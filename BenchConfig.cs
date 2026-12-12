@@ -112,6 +112,9 @@ namespace zgkk_sp_simulator
         [DataMember] public DriveMode Mode = DriveMode.Hand;
         [DataMember] public int Unit;
         [DataMember] public string Port = "";
+        // 窗口上次的位置和大小（没最大化时的），WinW = 0 表示还没存过
+        [DataMember] public int WinX, WinY, WinW, WinH;
+        [DataMember] public bool WinMax;
         [DataMember] public Dictionary<BenchKind, BenchSetup> Benches = new Dictionary<BenchKind, BenchSetup>();
 
         static readonly string FilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "bench_settings.json");

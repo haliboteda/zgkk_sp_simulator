@@ -285,12 +285,18 @@
             // 
             // cbPort
             // 
+            this.cbPort.DrawMode = System.Windows.Forms.DrawMode.OwnerDrawFixed;
             this.cbPort.DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDownList;
+            this.cbPort.DropDownWidth = 250;
             this.cbPort.FormattingEnabled = true;
+            this.cbPort.ItemHeight = 19;
             this.cbPort.Location = new System.Drawing.Point(42, 6);
             this.cbPort.Name = "cbPort";
             this.cbPort.Size = new System.Drawing.Size(78, 25);
             this.cbPort.TabIndex = 1;
+            this.cbPort.DrawItem += new System.Windows.Forms.DrawItemEventHandler(this.cbPort_DrawItem);
+            this.cbPort.DropDown += new System.EventHandler(this.cbPort_DropDown);
+            this.cbPort.SelectedIndexChanged += new System.EventHandler(this.cbPort_SelectedIndexChanged);
             // 
             // lblPort
             // 

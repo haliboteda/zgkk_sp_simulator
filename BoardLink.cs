@@ -2,9 +2,57 @@
 using System.Collections.Generic;
 using System.IO.Ports;
 using System.Threading;
+using Microsoft.Win32;
 
 namespace zgkk_sp_simulator
 {
+    // 系统里的一个串口
+    public class PortInfo
+    {
+        public string Name;         // COM3
+        public string Kind = "";    // 蓝牙 / 虚拟串口 / USB 转串口 / 板载串口
+        public bool Bluetooth;
+        public bool Exists = true;  // false = 上次用过、现在系统里没有了
+        public bool? Free;          // null = 还没查出来；蓝牙口不查，一直是 null
+        public bool Probing;
+    }
+
+    public static class PortList
+    {
+        // 系统现在有哪些串口。从注册表读（和设备管理器同一个来源），瞬间读完，不碰设备本身。
+        // 注册表里每个口记着它的驱动设备名，蓝牙的是 \Device\BthModem0 这种，靠它认出蓝牙口。
+        // 蓝牙口不能拿「打开试试」去查占用：对面的设备不在线时，打开会卡住好几秒甚至更久
+        public static List<PortInfo> Scan()
+        {
+            var list = new List<PortInfo>();
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DEVICEMAP\SERIALCOMM"))
+                {
+                    if (k != null)
+                        foreach (string dev in k.GetValueNames())
+                        {
+                            string name = (k.GetValue(dev) as string ?? "").Trim().TrimEnd('\0').ToUpperInvariant();
+                            if (!name.StartsWith("COM")) continue;
+                            string d = dev.ToLowerInvariant();
+                            bool bt = d.Contains("bth") || d.Contains("bluetooth");
+                            list.Add(new PortInfo
+                            {
+                                Name = name, Bluetooth = bt,
+                                Kind = bt ? "蓝牙" : d.Contains("com0com") || d.Contains("vspd") || d.Contains("virtual") ? "虚拟串口"
+                                    : d.Contains("\\serial") ? "板载串口" : "USB 转串口",
+                            });
+                        }
+                }
+            }
+            catch (Exception ex) { Console.WriteLine("读串口列表失败：" + ex.Message); }
+            list.Sort((x, y) => Number(x.Name) - Number(y.Name));
+            return list;
+        }
+
+        static int Number(string name) { int n; return int.TryParse(name.Substring(3), out n) ? n : 9999; }
+    }
+
     // 一个命令码该回什么。界面线程每一拍算好一整张表换上去，串口线程只查表，两边不用抢锁
     public class Reply
     {
@@ -36,19 +84,29 @@ namespace zgkk_sp_simulator
         public bool IsOpen { get { return port != null && port.IsOpen; } }
         public string PortName { get { return port == null ? "" : port.PortName; } }
 
-        // 打不开返回原因；成功返回 null
-        public string Open(string name)
+        // 打不开返回原因；成功返回 null。
+        // 被占着的话在 busyWaitMs 之内隔一会儿再试：我们自己后台查占用时也会把口打开一瞬间，正好撞上就会误报被占
+        public string Open(string name, int busyWaitMs = 0)
         {
             Close();
-            try
+            DateTime until = DateTime.Now.AddMilliseconds(busyWaitMs);
+            while (true)
             {
-                port = new SerialPort(name, 9600, Parity.None, 8, StopBits.One);
-                port.Open();
-                port.DataReceived += OnData;
-                return null;
+                try
+                {
+                    var p = new SerialPort(name, 9600, Parity.None, 8, StopBits.One);
+                    p.Open();
+                    p.DataReceived += OnData;
+                    port = p;
+                    return null;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    if (DateTime.Now >= until) return name + " 被别的程序占着";
+                    Thread.Sleep(150);
+                }
+                catch (Exception ex) { return name + " 打不开：" + ex.Message; }
             }
-            catch (UnauthorizedAccessException) { port = null; return name + " 被别的程序占着"; }
-            catch (Exception ex) { port = null; return name + " 打不开：" + ex.Message; }
         }
 
         public void Close()

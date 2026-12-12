@@ -27,6 +27,9 @@ namespace zgkk_sp_simulator
         readonly List<ParamDef> paramRows = new List<ParamDef>();   // 参数表每一行对应的定义，分组标题行是 null
         Label[] lamps = new Label[0];
         bool loading, dirty, paused;
+        // 系统里的串口，键是口的名字。只在界面线程里读写
+        readonly Dictionary<string, PortInfo> ports = new Dictionary<string, PortInfo>();
+        bool connecting;
         readonly Stopwatch clock = Stopwatch.StartNew();   // 界面定时器不准（50ms 实际常是 60 多），按真正过去的时间走
         DateTime lastWarn = DateTime.MinValue;
         const double WarnHoldSec = 8;
@@ -39,6 +42,7 @@ namespace zgkk_sp_simulator
             cliArgs = args ?? new string[0];
             InitializeComponent();
             settings = BenchSettings.Load();
+            RestoreWindow();
 
             cbBench.Items.AddRange(BenchConfig.BenchNames);
             cbUnit.Items.AddRange(BenchConfig.UnitNames);
@@ -62,47 +66,175 @@ namespace zgkk_sp_simulator
         }
 
         // ---------- 串口 ----------
+        // 规矩：凡是要「打开串口」的事（查占用、连接）一律放到后台线程做，界面线程只读注册表。
+        // 打开一个串口最坏能卡好几秒（蓝牙口尤其），放在界面线程里整个窗口就僵住了
 
         private void BenchForm_Load(object sender, EventArgs e)
         {
-            var ports = new List<string>(SerialPort.GetPortNames());
-            for (int n = 1; n <= 8; n++) if (!ports.Contains("COM" + n)) ports.Add("COM" + n);
-            ports.Sort((a, b) => a.Length != b.Length ? a.Length - b.Length : string.CompareOrdinal(a, b));
-            cbPort.Items.AddRange(ports.ToArray());
-
             // 命令行给了串口号就选中它并自动连接（自动化测试这么用），否则选上次用的
             string cli = cliArgs.FirstOrDefault(a => a.StartsWith("COM", StringComparison.OrdinalIgnoreCase));
-            string want = cli != null ? cli.ToUpperInvariant() : settings.Port;
-            if (!string.IsNullOrEmpty(want) && !cbPort.Items.Contains(want)) cbPort.Items.Add(want);
-            cbPort.SelectedItem = string.IsNullOrEmpty(want) ? cbPort.Items[0] : want;
+            RefreshPorts(cli != null ? cli.ToUpperInvariant() : settings.Port);
             if (cli != null) btnConnect_Click(this, EventArgs.Empty);
-
             simTimer.Start();
             portPoll.Start();
+        }
+
+        // 重新读一遍系统里的串口，下拉框跟着变；want = 要选中哪个（空 = 保持现在选的）。
+        // 然后在后台挨个查占用，查出一个刷一个
+        void RefreshPorts(string want = null)
+        {
+            if (string.IsNullOrEmpty(want)) want = cbPort.SelectedItem as string;
+            List<PortInfo> found = PortList.Scan();
+            // 上次用的 / 正连着的口系统里没有了，也留一行，标「不存在」
+            foreach (string keep in new[] { want, link.IsOpen ? link.PortName : null })
+                if (!string.IsNullOrEmpty(keep) && !found.Any(p => p.Name == keep)) found.Add(new PortInfo { Name = keep, Exists = false });
+            foreach (PortInfo p in found)
+            {
+                PortInfo old;
+                if (ports.TryGetValue(p.Name, out old)) { p.Free = old.Free; p.Probing = old.Probing; }
+            }
+            bool same = found.Count == cbPort.Items.Count && found.All(p => cbPort.Items.Contains(p.Name));
+            ports.Clear();
+            foreach (PortInfo p in found) ports[p.Name] = p;
+            if (!same)
+            {
+                cbPort.BeginUpdate();
+                cbPort.Items.Clear();
+                foreach (PortInfo p in found) cbPort.Items.Add(p.Name);
+                cbPort.EndUpdate();
+            }
+            if (cbPort.Items.Count > 0 && (cbPort.SelectedItem as string) != want)
+                cbPort.SelectedItem = want != null && cbPort.Items.Contains(want) ? want : cbPort.Items[0];
+            foreach (PortInfo p in found) Probe(p);
             ShowPortState();
         }
 
+        // 后台查一个口是不是空着。蓝牙口不查；正连着的不用查；上一次还没查完的不重复查
+        void Probe(PortInfo p)
+        {
+            if (p.Bluetooth || !p.Exists || p.Probing || connecting) return;
+            if (link.IsOpen && link.PortName == p.Name) { p.Free = true; return; }
+            p.Probing = true;
+            string name = p.Name;
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            {
+                bool free = BoardLink.IsFree(name);
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        PortInfo now;
+                        if (!ports.TryGetValue(name, out now)) return;
+                        now.Probing = false;
+                        if (now.Free == free) return;
+                        now.Free = free;
+                        // 下拉开着的时候列表是另一个窗口，这样才能让它重画
+                        cbPort.BeginUpdate(); cbPort.EndUpdate();
+                        ShowPortState();
+                    }));
+                }
+                catch (InvalidOperationException) { }   // 窗口已经关了
+            });
+        }
+
+        private void cbPort_DropDown(object sender, EventArgs e) { RefreshPorts(); }
+
+        private void cbPort_SelectedIndexChanged(object sender, EventArgs e) { ShowPortState(); }
+
+        PortInfo PortOf(string name)
+        {
+            PortInfo p;
+            return name != null && ports.TryGetValue(name, out p) ? p : new PortInfo { Name = name ?? "", Exists = false };
+        }
+
+        bool IsOurs(string name) { return link.IsOpen && link.PortName == name; }
+
+        // 一个口的色点和一句话：绿 = 我们连着；灰 = 空着；红 = 被占着；蓝 = 蓝牙（不查占用）；空心 = 还在查 / 不存在
+        Color PortColor(PortInfo p)
+        {
+            if (IsOurs(p.Name)) return Color.LimeGreen;
+            if (!p.Exists) return Color.Transparent;
+            if (p.Bluetooth) return Color.DodgerBlue;
+            return p.Free == null ? Color.Transparent : p.Free.Value ? Color.Silver : Color.Red;
+        }
+
+        string PortNote(PortInfo p)
+        {
+            if (IsOurs(p.Name)) return "已连接";
+            if (!p.Exists) return "系统里没有这个口";
+            if (p.Bluetooth) return "蓝牙（不查占用）";
+            return p.Kind + " · " + (p.Free == null ? "检查中…" : p.Free.Value ? "空闲" : "被占用");
+        }
+
+        private void cbPort_DrawItem(object sender, DrawItemEventArgs e)
+        {
+            if (e.Index < 0) return;
+            PortInfo p = PortOf((string)cbPort.Items[e.Index]);
+            bool inBox = (e.State & DrawItemState.ComboBoxEdit) != 0;
+            // 框里那一格不要选中时的蓝底（看着像出了错），列表里的照常高亮
+            if (inBox) e.Graphics.FillRectangle(cbPort.Enabled ? SystemBrushes.Window : SystemBrushes.Control, e.Bounds); else e.DrawBackground();
+            var dot = new Rectangle(e.Bounds.Left + 3, e.Bounds.Top + (e.Bounds.Height - 10) / 2, 10, 10);
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            Color c = PortColor(p);
+            if (c == Color.Transparent) e.Graphics.DrawEllipse(Pens.Silver, dot);
+            else using (var b = new SolidBrush(c)) e.Graphics.FillEllipse(b, dot);
+            bool selected = (e.State & DrawItemState.Selected) != 0 && !inBox;
+            bool dim = !cbPort.Enabled || !p.Exists || p.Free == false && !IsOurs(p.Name);
+            Color fore = selected ? SystemColors.HighlightText : dim ? Color.Gray : SystemColors.WindowText;
+            var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPadding;
+            TextRenderer.DrawText(e.Graphics, p.Name, e.Font, new Rectangle(dot.Right + 4, e.Bounds.Top, 52, e.Bounds.Height), fore, flags);
+            if (!inBox) TextRenderer.DrawText(e.Graphics, PortNote(p), e.Font, new Rectangle(dot.Right + 58, e.Bounds.Top, e.Bounds.Width - 75, e.Bounds.Height), selected ? fore : Color.Gray, flags);
+        }
+
+        // 连接也在后台做：蓝牙口对面不在线时，打开要等很久才失败
         private void btnConnect_Click(object sender, EventArgs e)
         {
-            if (link.IsOpen) { link.Close(); ShowStatus("串口已断开", false); }
-            else
+            if (connecting) return;
+            if (link.IsOpen) { link.Close(); ShowStatus("串口已断开", false); RefreshPorts(); return; }
+            string name = cbPort.SelectedItem as string;
+            if (string.IsNullOrEmpty(name)) { ShowStatus("系统里一个串口都没有", true); return; }
+            connecting = true;
+            btnConnect.Enabled = cbPort.Enabled = false;
+            btnConnect.Text = "连接中";
+            ShowStatus("正在打开 " + name + (PortOf(name).Bluetooth ? "（蓝牙口，对面不在线的话要等一会儿）" : "") + " …", false);
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
             {
-                string name = cbPort.Text;
-                string err = link.Open(name);
-                if (err != null) ShowStatus(err, true);
-                else { settings.Port = name; dirty = true; ShowStatus(name + " 已连接，等校验台发命令", false); }
-            }
-            ShowPortState();
+                string err = link.Open(name, 1500);
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        connecting = false;
+                        btnConnect.Enabled = true;
+                        lastWarn = DateTime.MinValue;
+                        if (err != null) ShowStatus(err, true);
+                        else { settings.Port = name; dirty = true; ShowStatus(name + " 已连接，等校验台发命令", false); }
+                        RefreshPorts();
+                    }));
+                }
+                catch (InvalidOperationException) { link.Close(); }   // 还没连上窗口就关了
+            });
         }
 
-        private void portPoll_Tick(object sender, EventArgs e) { ShowPortState(); }
+        // 每秒一次：串口插拔了下拉框跟着变，选中的那个口重查一下占用。下拉开着的时候不动它，免得列表在手底下跳
+        private void portPoll_Tick(object sender, EventArgs e)
+        {
+            if (cbPort.DroppedDown || connecting) return;
+            List<PortInfo> found = PortList.Scan();
+            bool same = found.All(p => ports.ContainsKey(p.Name)) && ports.Values.All(p => !p.Exists || found.Any(f => f.Name == p.Name));
+            if (!same) { RefreshPorts(); return; }
+            Probe(PortOf(cbPort.SelectedItem as string));
+        }
 
-        // 绿 = 我们连着；红 = 被别的程序占着；灰 = 空着没连
         void ShowPortState()
         {
+            if (connecting) return;
             btnConnect.Text = link.IsOpen ? "断开" : "连接";
             cbPort.Enabled = !link.IsOpen;
-            portState.BackColor = link.IsOpen ? Color.LimeGreen : BoardLink.IsFree(cbPort.Text) ? Color.Gray : Color.Red;
+            Color c = PortColor(PortOf(cbPort.SelectedItem as string));
+            if (c == Color.Transparent) c = Color.Gray;
+            if (portState.BackColor != c) portState.BackColor = c;
+            cbPort.Invalidate();
         }
 
         // 旧版页面另起一个进程开：它自己占串口，关掉那个窗口串口就放开了，两页互不牵连
@@ -118,7 +250,23 @@ namespace zgkk_sp_simulator
         {
             simTimer.Stop();
             link.Dispose();
+            // 记下窗口的位置和大小；最大化 / 最小化着关的，记的是还原之后的那个框
+            Rectangle r = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            settings.WinX = r.X; settings.WinY = r.Y; settings.WinW = r.Width; settings.WinH = r.Height;
+            settings.WinMax = WindowState == FormWindowState.Maximized;
             settings.Save();
+        }
+
+        // 窗口放回上次的位置和大小。那块屏幕现在不在了（比如拔了外接屏）就不管，照默认居中
+        void RestoreWindow()
+        {
+            if (settings.WinW <= 0 || settings.WinH <= 0) return;
+            var r = new Rectangle(settings.WinX, settings.WinY, Math.Max(MinimumSize.Width, settings.WinW), Math.Max(MinimumSize.Height, settings.WinH));
+            var grip = new Rectangle(r.X + 40, r.Y, Math.Max(1, r.Width - 80), 30);   // 标题栏得有一截落在屏幕里，不然拖不回来
+            if (!Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(grip))) return;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = r;
+            if (settings.WinMax) WindowState = FormWindowState.Maximized;
         }
 
         // ---------- 换台子 ----------
@@ -536,26 +684,62 @@ namespace zgkk_sp_simulator
             Graphics g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             int w = curve.ClientSize.Width, h = curve.ClientSize.Height;
-            const int left = 44, pad = 10;
+            const int left = 8, pad = 10;
+            int head = Font.Height + 8;      // 最上面一排留给图例，曲线画在它下面
+            Color blue = Color.FromArgb(28, 126, 214);
             double set = model.P["set"], top = set > 0 ? set * 1.25 : 1;
             double lo = model.Negative ? -top : 0, hi = model.Negative ? 0 : top;
-            Func<double, float> y = v => (float)(h - pad - (v - lo) / (hi - lo) * (h - 2 * pad));
+            Func<double, float> y = v => (float)(h - pad - (v - lo) / (hi - lo) * (h - pad - head - pad));
 
-            // 参考线：整定、回座、密封
-            var marks = new[] { Tuple.Create(set, "整定", Color.Crimson), Tuple.Create(model.P["reseat"], "回座", Color.DarkOrange), Tuple.Create(model.SealPressure, "密封", Color.Gray) };
+            // 参考线：整定、回座、密封。两条压在同一个高度（比如回座和密封都是 0.9）就合成一条，名字写在一起，
+            // 不然后画的盖住先画的，只看得见一种颜色，分不清是哪条
+            var marks = new List<Tuple<double, string, Color>>
+            {
+                Tuple.Create(set, "整定", Color.Crimson), Tuple.Create(model.P["reseat"], "回座", Color.DarkOrange), Tuple.Create(model.SealPressure, "密封", Color.SeaGreen),
+            };
+            for (int i = 0; i < marks.Count; i++)
+                for (int j = marks.Count - 1; j > i; j--)
+                    if (Math.Abs(y(marks[i].Item1) - y(marks[j].Item1)) < 3)
+                    {
+                        marks[i] = Tuple.Create(marks[i].Item1, marks[i].Item2 + " = " + marks[j].Item2, marks[i].Item3);
+                        marks.RemoveAt(j);
+                    }
             foreach (Tuple<double, string, Color> m in marks)
             {
                 float yy = y(model.Negative ? -m.Item1 : m.Item1);
-                using (var pen = new Pen(m.Item3) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash }) g.DrawLine(pen, left, yy, w, yy);
-                using (var br = new SolidBrush(m.Item3)) g.DrawString(m.Item2, Font, br, 4, yy - 9);
+                using (var pen = new Pen(m.Item3, 1.6F) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash }) g.DrawLine(pen, left, yy, w, yy);   // 粗细和图例里的线样一样
             }
-            if (history.Count < 2) return;
-            double t0 = history[history.Count - 1].X - CurveSpanSec;
-            var pts = new List<PointF>(history.Count);
-            foreach (PointF p in history)
-                if (p.X >= t0) pts.Add(new PointF((float)(left + (p.X - t0) / CurveSpanSec * (w - left)), Math.Max(0, Math.Min(h, y(p.Y)))));
-            if (pts.Count < 2) return;
-            using (var pen = new Pen(Color.FromArgb(28, 126, 214), 2F)) g.DrawLines(pen, pts.ToArray());
+
+            // 曲线
+            if (history.Count >= 2)
+            {
+                double t0 = history[history.Count - 1].X - CurveSpanSec;
+                var pts = new List<PointF>(history.Count);
+                foreach (PointF p in history)
+                    if (p.X >= t0) pts.Add(new PointF((float)(left + (p.X - t0) / CurveSpanSec * (w - left)), Math.Max(head, Math.Min(h, y(p.Y)))));
+                if (pts.Count >= 2) using (var pen = new Pen(blue, 2F)) g.DrawLines(pen, pts.ToArray());
+            }
+
+            // 图例：最上面一排，从左到右是曲线和每条参考线各一项 —— 一小段线样 + 名字 + 数值
+            g.FillRectangle(Brushes.White, 0, 0, w, head);
+            int x = left;
+            x = Legend(g, x, head, blue, false, "校验压力（最近 " + CurveSpanSec.ToString("0") + " 秒）");
+            foreach (Tuple<double, string, Color> m in marks)
+                x = Legend(g, x, head, m.Item3, true, m.Item2 + " " + ShowP(model.Negative ? -m.Item1 : m.Item1));
+            g.DrawLine(Pens.Gainsboro, 0, head, w, head);
+        }
+
+        // 画图例里的一项，返回下一项从哪儿开始
+        int Legend(Graphics g, int x, int head, Color color, bool dashed, string text)
+        {
+            using (var pen = new Pen(color, dashed ? 1.6F : 2F))
+            {
+                if (dashed) pen.DashStyle = System.Drawing.Drawing2D.DashStyle.Dash;
+                g.DrawLine(pen, x, head / 2, x + 26, head / 2);
+            }
+            Size sz = TextRenderer.MeasureText(text, Font);
+            TextRenderer.DrawText(g, text, Font, new Point(x + 30, (head - sz.Height) / 2), dashed ? color : Color.Black);
+            return x + 30 + sz.Width + 18;
         }
     }
 }
