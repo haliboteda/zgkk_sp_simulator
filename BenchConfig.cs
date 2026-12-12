@@ -1,0 +1,249 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
+
+namespace zgkk_sp_simulator
+{
+    // 一个命令码上接的是什么
+    public enum ChanKind { Pressure, Hydraulic, Lift, Flow, Sound, Temp, BubbleCount, BubbleReset, Fixed }
+
+    // 这一路现在的毛病
+    public enum ChanFault { Ok, Zero, Full, Silent, Drift }
+
+    // 通道表的一行
+    [DataContract]
+    public class ChanRow
+    {
+        [DataMember] public string Op = "";        // 命令码，十六进制
+        [DataMember] public ChanKind Kind = ChanKind.Fixed;
+        [DataMember] public double From, To;       // 量程；固定值那一行 From 就是要回的数
+        [DataMember] public bool Invert;           // 校验台把这只传感器当「翻转」读：满值 - 读数
+        [DataMember] public ChanFault Fault = ChanFault.Ok;
+
+        public const int RawMax = 32767;
+
+        public static readonly string[] KindNames = { "校验压力", "液压压力", "位移", "流量计", "声音", "温度计", "气泡计数", "气泡置零", "固定值" };
+        public static readonly string[] FaultNames = { "正常", "断线（回 0）", "顶到满值", "不回包", "零点漂了 +2%" };
+
+        public int OpCode { get { int v; return int.TryParse(Op, NumberStyles.HexNumber, null, out v) ? v : -1; } }
+        public bool HasRange { get { return Kind != ChanKind.BubbleCount && Kind != ChanKind.BubbleReset && Kind != ChanKind.Fixed; } }
+
+        public string Unit(BenchModel m)
+        {
+            switch (Kind)
+            {
+                case ChanKind.Pressure: return m.PressureUnit;
+                case ChanKind.Hydraulic: return "MPa";
+                case ChanKind.Lift: return "mm";
+                case ChanKind.Flow: return "m³/h";
+                case ChanKind.Sound: return "dB";
+                case ChanKind.Temp: return "℃";
+                case ChanKind.BubbleCount: return "个";
+                default: return "";
+            }
+        }
+
+        public double Value(BenchModel m)
+        {
+            switch (Kind)
+            {
+                case ChanKind.Pressure: return m.Pressure;
+                case ChanKind.Hydraulic: return m.Hydraulic;
+                case ChanKind.Lift: return m.Lift;
+                case ChanKind.Flow: return m.Flow;
+                case ChanKind.Sound: return m.Sound;
+                case ChanKind.Temp: return m.TempC;
+                case ChanKind.BubbleCount: return m.Bubbles;
+                default: return 0;
+            }
+        }
+
+        public bool OverRange(BenchModel m)
+        {
+            if (!HasRange) return false;
+            double v = Value(m);
+            return v > Math.Max(From, To) || v < Math.Min(From, To);
+        }
+
+        // 回给校验台的原始值；-1 = 这一路不回包。换算是校验台那边线性换算的反过来，见 zgkk docs/数采板通信协议.md
+        public int Raw(BenchModel m, int jitter, Random rnd)
+        {
+            if (Fault == ChanFault.Silent) return -1;
+            if (Kind == ChanKind.Fixed) return Clamp16((int)Math.Round(From));
+            if (Kind == ChanKind.BubbleReset) return 0;
+            if (Kind == ChanKind.BubbleCount) return Clamp16(m.Bubbles);
+            if (Fault == ChanFault.Zero) return 0;
+            if (Fault == ChanFault.Full) return RawMax;
+            double f = To == From ? 0 : (Value(m) - From) / (To - From);
+            if (Fault == ChanFault.Drift) f += 0.02;
+            int raw = (int)Math.Round(Math.Max(0, Math.Min(1, f)) * RawMax);
+            if (jitter > 0) raw = Math.Max(0, Math.Min(RawMax, raw + rnd.Next(-jitter, jitter + 1)));
+            return Invert ? RawMax - raw : raw;
+        }
+
+        static int Clamp16(int v) { return Math.Max(0, Math.Min(0xFFFF, v)); }
+    }
+
+    // 参数表里的一行：分组、键、显示名、单位、哪种台子有
+    public class ParamDef
+    {
+        public string Group, Key, Name, Unit;
+        public Func<BenchModel, bool> For;
+        public bool IsDy { get { return Key.StartsWith("dy_"); } }
+    }
+
+    // 一种台子的全部设置
+    [DataContract]
+    public class BenchSetup
+    {
+        [DataMember] public Dictionary<string, double> P = new Dictionary<string, double>();
+        [DataMember] public List<ChanRow> Rows = new List<ChanRow>();
+    }
+
+    // 整个程序存在 bench_settings.json 里的东西：三种台子各一份，加上上次用的台子 / 模式 / 单位 / 串口
+    [DataContract]
+    public class BenchSettings
+    {
+        [DataMember] public BenchKind Kind = BenchKind.SafetyOnline;
+        [DataMember] public DriveMode Mode = DriveMode.Hand;
+        [DataMember] public int Unit;
+        [DataMember] public string Port = "";
+        [DataMember] public Dictionary<BenchKind, BenchSetup> Benches = new Dictionary<BenchKind, BenchSetup>();
+
+        static readonly string FilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "bench_settings.json");
+        static readonly DataContractJsonSerializer Json = new DataContractJsonSerializer(typeof(BenchSettings));
+
+        public static BenchSettings Load()
+        {
+            try
+            {
+                if (File.Exists(FilePath))
+                    using (FileStream f = File.OpenRead(FilePath))
+                    {
+                        var s = (BenchSettings)Json.ReadObject(f);
+                        if (s.Benches == null) s.Benches = new Dictionary<BenchKind, BenchSetup>();
+                        return s;
+                    }
+            }
+            catch (Exception ex) { Console.WriteLine("bench_settings.json 读不了，用默认值：" + ex.Message); }
+            return new BenchSettings();
+        }
+
+        public void Save()
+        {
+            try { using (FileStream f = File.Create(FilePath)) Json.WriteObject(f, this); }
+            catch (Exception ex) { Console.WriteLine("bench_settings.json 没存上：" + ex.Message); }
+        }
+
+        // 这种台子的设置；没存过，或者后来的版本多了参数，用默认值补齐
+        public BenchSetup Of(BenchKind kind)
+        {
+            BenchSetup s;
+            if (!Benches.TryGetValue(kind, out s) || s == null) Benches[kind] = s = new BenchSetup();
+            if (s.P == null) s.P = new Dictionary<string, double>();
+            foreach (KeyValuePair<string, double> d in BenchConfig.DefaultParams(kind))
+                if (!s.P.ContainsKey(d.Key)) s.P[d.Key] = d.Value;
+            if (s.Rows == null || s.Rows.Count == 0) s.Rows = BenchConfig.DefaultRows(kind);
+            return s;
+        }
+
+        public void RestoreDefaults(BenchKind kind) { Benches.Remove(kind); }
+    }
+
+    public static class BenchConfig
+    {
+        public static readonly string[] BenchNames = { "安全阀在线", "安全阀离线", "呼吸阀" };
+        public static readonly string[] ModeNames = { "我来点", "跟校验台", "自己走" };
+        public static readonly string[] ModeTips =
+        {
+            "按钮你来点；再点一下同一个按钮 = 停住保压",
+            "按钮变灰：校验台的继电器通了哪一路，就等于按着哪个按钮",
+            "按钮变灰：模拟器自己连续起跳 3 次，然后停在密封压力保压",
+        };
+
+        // 显示单位（只管模拟器自己怎么显示，回给校验台的原始值不变）：名字、从 MPa 换过去乘的数、小数位
+        public static readonly string[] UnitNames = { "MPa", "bar", "psi", "kgf/cm²（公斤）" };
+        public static readonly string[] UnitShort = { "MPa", "bar", "psi", "kgf/cm²" };
+        public static readonly double[] UnitFactor = { 1, 10, 145.038, 10.1972 };
+        public static readonly string[] UnitFormat = { "0.000", "0.00", "0.0", "0.00" };
+
+        static bool Any(BenchModel m) { return true; }
+        static bool Offline(BenchModel m) { return m.IsOffline; }
+
+        static ParamDef D(string group, string key, string name, string unit, Func<BenchModel, bool> f = null)
+        {
+            return new ParamDef { Group = group, Key = key, Name = name, Unit = unit, For = f ?? Any };
+        }
+
+        // 参数表的全部行。单位写 "P" 的跟着台子走（MPa / Pa）
+        public static readonly ParamDef[] Defs =
+        {
+            D("气路", "src", "气源压力", "P"),
+            D("气路", "vol", "被充容积", "L"),
+            D("气路", "dIn", "给压孔径", "mm"),
+            D("气路", "dOut", "泄压孔径", "mm"),
+            D("气路", "hydMax", "液压上限", "MPa", Offline),
+            D("气路", "hydRise", "液压上升速度", "MPa/s", Offline),
+            D("被测阀门", "set", "整定压力", "P"),
+            D("被测阀门", "reseat", "回座压力", "P"),
+            D("被测阀门", "dValve", "开启后的通径", "mm"),
+            D("被测阀门", "lift", "开启高度", "mm"),
+            D("被测阀门", "bubN", "密封压力下的气泡", "个/分"),
+            D("被测阀门", "sealPct", "密封压力", "% 整定"),
+            D("被测阀门", "bubVol", "一个气泡的体积", "cm³"),
+            D("继电器分工", BenchModel.DyKey(Act.Supply), "给压", ""),
+            D("继电器分工", BenchModel.DyKey(Act.Vent), "泄压", ""),
+            D("继电器分工", BenchModel.DyKey(Act.Clamp), "夹紧（液压输出）", "", Offline),
+            D("继电器分工", BenchModel.DyKey(Act.Release), "松开（液压回油）", "", Offline),
+            D("环境和干扰", "tAmb", "环境温度", "℃"),
+            D("环境和干扰", "sBase", "环境噪声", "dB"),
+            D("环境和干扰", "jitter", "读数抖动", "±个数"),
+            D("环境和干扰", "delay", "回包延迟", "ms"),
+            D("环境和干扰", "safeP", "人体安全压力", "MPa", Offline),
+        };
+
+        public static Dictionary<string, double> DefaultParams(BenchKind kind)
+        {
+            bool br = kind == BenchKind.Breath;
+            // 继电器分工的默认值跟校验台 Sensor_relay.Config 一样：DY1 给压、DY2 泄压、DY3 液压输出、DY4 液压回油
+            return new Dictionary<string, double>
+            {
+                // 安全阀：20 L 的容积配 3 mm 的给压孔，约 9 秒升到 1 MPa；起跳后阀门开着大约半秒，校验台来得及看到位移
+                { "src", br ? 6000 : 2.0 }, { "vol", br ? 50 : 20 }, { "dIn", br ? 4 : 3 }, { "dOut", br ? 8 : 6 },
+                { "hydMax", 16 }, { "hydRise", 4 },
+                { "set", br ? 1500 : 1.0 }, { "reseat", br ? 1200 : 0.9 }, { "dValve", br ? 20 : 6 }, { "lift", 4 },
+                { "bubN", 0 }, { "sealPct", 90 }, { "bubVol", 0.3 },
+                { BenchModel.DyKey(Act.Supply), 1 }, { BenchModel.DyKey(Act.Vent), 2 }, { BenchModel.DyKey(Act.Clamp), 3 }, { BenchModel.DyKey(Act.Release), 4 },
+                { "tAmb", 25 }, { "sBase", 45 }, { "jitter", 0 }, { "delay", 0 }, { "safeP", 0.01 },
+            };
+        }
+
+        static ChanRow R(string op, ChanKind kind, double from = 0, double to = 0) { return new ChanRow { Op = op, Kind = kind, From = from, To = to }; }
+
+        // 默认的通道表。压力那几行的命令码和量程照校验台自带的传感器表（02/05/06/07 = 1 / 2.5 / 6 / 16 MPa），现场不一样就改
+        public static List<ChanRow> DefaultRows(BenchKind kind)
+        {
+            if (kind == BenchKind.Breath)
+                return new List<ChanRow>
+                {
+                    R("02", ChanKind.Pressure, -10000, 10000), R("05", ChanKind.Pressure, -50000, 50000),
+                    R("03", ChanKind.Flow, 0, 100), R("0B", ChanKind.Temp, -50, 150),
+                    R("09", ChanKind.BubbleCount), R("10", ChanKind.BubbleReset),
+                };
+            var rows = new List<ChanRow>
+            {
+                R("02", ChanKind.Pressure, 0, 1), R("05", ChanKind.Pressure, 0, 2.5), R("06", ChanKind.Pressure, 0, 6), R("07", ChanKind.Pressure, 0, 16),
+                R("04", ChanKind.Lift, 0, 5), R("09", ChanKind.BubbleCount), R("10", ChanKind.BubbleReset),
+                R("0A", ChanKind.Sound, 30, 130), R("0B", ChanKind.Temp, -50, 150),
+            };
+            if (kind == BenchKind.SafetyOffline) rows.Insert(4, R("08", ChanKind.Hydraulic, 0, 40));
+            return rows;
+        }
+
+        public static IEnumerable<ParamDef> DefsFor(BenchModel m) { return Defs.Where(d => d.For(m)); }
+    }
+}
