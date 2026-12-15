@@ -360,3 +360,5 @@ MigrationBackup/
 FodyWeavers.xsd
 *.exe
 *.config
+# app.config 是项目要编进去的运行时声明（.NET Framework 4.8），不能跟着 *.config 一起忽略，不然取出来的代码编译不了
+!app.config
