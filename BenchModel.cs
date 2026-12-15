@@ -32,11 +32,16 @@ namespace zgkk_sp_simulator
         public bool Clamp { get; private set; }
         public bool Negative { get; private set; }       // 呼吸阀：负压方向
         public int Pops { get; private set; }
-        public double TempC { get { return tempK - 273.15; } }
+        public double TempC { get { return tempK - 273.15; } }   // 台子腔体里的气体温度
+        // 阀门出口温度，温度计那一路回的就是它。校验台安全阀在线可以按温度判开：读数离基值超过判开变化量就算开启，
+        // 升降都算（zgkk Sensor_deltaJudge：蒸汽升温、液氮降温）。阀门关着 = 环境温度；一开就朝「排放介质温度」走，
+        // 开得越大越接近；关上后慢慢回到环境温度
+        public double OutletTempC { get; private set; }
         public double Lift { get; private set; }         // mm
         public double Flow { get; private set; }         // m³/h
         public double Sound { get; private set; }        // dB
         public double BubblesPerMin { get; private set; }
+        public double LeakDropPaPerMin { get; private set; }   // 泄漏程度换算出来的压降，不在漏的时候是 0
         public double Time { get; private set; }
 
         int bubbles;            // 串口线程读、置零
@@ -177,6 +182,17 @@ namespace zgkk_sp_simulator
 
         // ---------- 清空 ----------
 
+        // 通道表里手改了原始值：直接改模型里的量，之后从这个值接着算
+        public void SetPressure(double p)
+        {
+            if (IsBreath) Negative = p < 0;
+            Pressure = IsBreath ? p : Math.Max(0, p);
+            Say("压力手改为 " + Fmt(Pressure));
+        }
+        public void SetHydraulic(double p) { Hydraulic = Math.Max(0, p); Say("液压手改为 " + Hydraulic.ToString("0.00") + " MPa"); }
+        public void SetTemp(double c) { OutletTempC = c; Say("出口温度手改为 " + c.ToString("0.0") + " ℃（会慢慢回到环境温度）"); }
+        public void SetBubbles(int n) { Interlocked.Exchange(ref bubbles, Math.Max(0, Math.Min(65535, n))); bubbleAcc = 0; Say("气泡数手改为 " + n); }
+
         public void ClearCounters() { Pops = 0; Interlocked.Exchange(ref bubbles, 0); bubbleAcc = 0; }
 
         public void ResetAll()
@@ -184,7 +200,7 @@ namespace zgkk_sp_simulator
             ClearCounters();
             Pressure = 0; Hydraulic = 0; Open = false; Supply = Vent = Clamp = Negative = false;
             Lift = 0; Flow = 0; Time = 0; selfPhase = 0; relayBits = 0;
-            tempK = V("tAmb") + 273.15; Sound = V("sBase");
+            tempK = V("tAmb") + 273.15; Sound = V("sBase"); OutletTempC = V("tAmb");
         }
 
         public void ModeChanged() { Supply = Vent = false; Pops = 0; selfPhase = 0; }
@@ -210,9 +226,11 @@ namespace zgkk_sp_simulator
 
             double set = V("set") * Scale, reseat = V("reseat") * Scale, vol = Math.Max(1e-6, V("vol") / 1000);
             double tAmb = V("tAmb") + 273.15, bubVol = Math.Max(0.01, V("bubVol"));
-            // 「密封压力下每分钟 N 个气泡」折算成一个小孔：流量跟孔径的平方成正比，用 1mm 孔的流量反推
-            double need = V("bubN") / 60 * bubVol * 1e-6 * Rho0, refFlow = MassFlow(1, SealPressure * Scale + Patm, Patm, tAmb);
-            double dLeak = V("bubN") > 0 && refFlow > 0 ? Math.Sqrt(need / refFlow) : 0;
+            // 泄漏：填的「个/分」就是这只阀门的泄漏程度。阀门关着、里面有压力就按这个数匀速出气泡，不跟压力变
+            // （30 个/分 = 稳稳地 2 秒一个）。漏掉的气 = 气泡数 × 一个气泡的体积，跟着把压力一点点带下来。
+            // 「有压力」= 高于密封压力的 2%，压力泄干净了就不再冒
+            double leakMass = Math.Max(0, V("bubN")) / 60 * bubVol * 1e-6 * Rho0;   // kg/s
+            double leakFloor = Math.Max(SealPressure * Scale * 0.02, IsBreath ? 1 : 100);
             if (bubbleZeroed) { bubbleZeroed = false; bubbleAcc = 0; }
 
             const int n = 20;
@@ -225,7 +243,7 @@ namespace zgkk_sp_simulator
                 double liftMax = Math.Max(1e-6, V("lift"));
                 Lift += ((Open ? liftMax : 0) - Lift) * Math.Min(1, h / (Open ? 0.02 : 0.25));
                 qValve = MassFlow(V("dValve") * Math.Sqrt(Math.Max(0, Lift / liftMax)), pa, Patm, tempK);
-                qLeak = Open || Lift > liftMax * 0.02 ? 0 : MassFlow(dLeak, pa, Patm, tempK);
+                qLeak = Open || Lift > liftMax * 0.02 || g <= leakFloor ? 0 : leakMass;
                 double qout = (Vent ? MassFlow(V("dOut"), pa, Patm, tempK) : 0) + qValve + qLeak;
                 double g2 = Math.Max(0, g + (qin - qout) * R * tempK / vol * h);
                 tempK += tempK * (K - 1) / K * (g2 - g) / pa * 0.35;   // 充气发热、放气变冷（打了折：容器壁会吸热）
@@ -240,7 +258,20 @@ namespace zgkk_sp_simulator
 
             Pressure = g / Scale * sign;
             Time += dt;
+
+            // 出口温度：目标 = 环境温度 + (介质温度 − 环境温度) × 开度。往介质那边走按「出口温度响应」，
+            // 往回走（关阀后管子自己回温）慢 8 倍。呼吸阀没有这两个参数，就一直是环境温度
+            {
+                double amb = V("tAmb"), med = P.ContainsKey("mediumT") && !IsBreath ? V("mediumT") : amb;
+                double open = Math.Max(0, Math.Min(1, Lift / Math.Max(1e-6, V("lift"))));
+                double target = amb + (med - amb) * open;
+                double tau = Math.Max(0.05, P.ContainsKey("tRise") ? V("tRise") : 1);
+                bool toward = Math.Abs(target - amb) > Math.Abs(OutletTempC - amb) - 1e-9 && open > 0.02;
+                if (!toward) tau *= 8;
+                OutletTempC += (target - OutletTempC) * Math.Min(1, dt / tau);
+            }
             BubblesPerMin = qLeak / Rho0 * 1e6 / bubVol * 60;
+            LeakDropPaPerMin = qLeak * R * tempK / vol * 60;   // 漏掉的气（kg/s）换成这个容积里的压降
             Flow = (qValve + qLeak) / Rho0 * 3600;
             Sound = V("sBase") + 22 * Math.Log10(1 + (qValve + qLeak * 50 + (Vent ? 0.002 : 0)) / 0.0004);
         }

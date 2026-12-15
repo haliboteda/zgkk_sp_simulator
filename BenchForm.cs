@@ -12,8 +12,27 @@ namespace zgkk_sp_simulator
     // 「假的台子」那一页：操作台按钮 + 参数表 + 曲线 + 继电器灯 + 通道表。
     // 算数在 BenchModel，串口在 BoardLink，设置在 BenchSettings；这里只管把它们接到界面上。
     // 所有设置改了立刻生效，自动存进 bench_settings.json。
-    public partial class BenchForm : Form
+    public partial class BenchForm : Form, IMessageFilter
     {
+        // 表格里的输入框只有换格子 / 回车才提交；点曲线、读数、空白处这些拿不到焦点的地方，输入框一直开着、值不算数。
+        // 所以在窗口任何地方按下鼠标，只要不是点在正在输入的那个框里，就先把输入的值提交。
+        // 只管文字框：下拉框选了就生效，而且它的列表是另一个窗口，在这里提交会把列表关掉
+        public bool PreFilterMessage(ref Message m)
+        {
+            const int WM_LBUTTONDOWN = 0x0201, WM_RBUTTONDOWN = 0x0204, WM_NCLBUTTONDOWN = 0x00A1;
+            if (m.Msg != WM_LBUTTONDOWN && m.Msg != WM_RBUTTONDOWN && m.Msg != WM_NCLBUTTONDOWN) return false;
+            foreach (DataGridView g in new[] { paramGrid, chanGrid })
+            {
+                var box = g.EditingControl as TextBox;
+                if (box == null || !g.IsCurrentCellInEditMode) continue;
+                if (box.RectangleToScreen(box.ClientRectangle).Contains(Cursor.Position)) continue;
+                g.EndEdit();
+                // 点在表格外面：表格交出焦点，不然（EditOnEnter）它又把这一格打开，光标还在闪，看着像没采纳
+                if (!g.RectangleToScreen(g.ClientRectangle).Contains(Cursor.Position) && g.ContainsFocus) ActiveControl = null;
+            }
+            return false;   // 只是顺手提交，这一下点击照常交给被点的控件
+        }
+
         const double StepSec = 0.05;      // 模型一步最多走多少秒
         const double CurveSpanSec = 60;   // 曲线显示最近多少秒
 
@@ -41,6 +60,7 @@ namespace zgkk_sp_simulator
         {
             cliArgs = args ?? new string[0];
             InitializeComponent();
+            AddStepColumns();
             settings = BenchSettings.Load();
             RestoreWindow();
 
@@ -55,6 +75,7 @@ namespace zgkk_sp_simulator
             link.RelayBits = () => model.RelayBits;
             link.RelayWritten = model.WriteRelays;
             link.BubbleZeroed = model.ZeroBubbles;
+            link.UnknownOp = op => { if (IsHandleCreated) BeginInvoke(new Action(() => WarnUnknown(op))); };
 
             loading = true;
             cbUnit.SelectedIndex = Math.Max(0, Math.Min(BenchConfig.UnitNames.Length - 1, settings.Unit));
@@ -76,6 +97,11 @@ namespace zgkk_sp_simulator
             RefreshPorts(cli != null ? cli.ToUpperInvariant() : settings.Port);
             if (cli != null) btnConnect_Click(this, EventArgs.Empty);
             simTimer.Start();
+            Application.AddMessageFilter(this);
+            // 切到别的窗口、或者键盘把焦点移出表格，也算离开输入框
+            Deactivate += (s, ev) => { paramGrid.EndEdit(); chanGrid.EndEdit(); };
+            paramGrid.Leave += (s, ev) => paramGrid.EndEdit();
+            chanGrid.Leave += (s, ev) => chanGrid.EndEdit();
             portPoll.Start();
         }
 
@@ -249,6 +275,7 @@ namespace zgkk_sp_simulator
         private void BenchForm_FormClosing(object sender, FormClosingEventArgs e)
         {
             simTimer.Stop();
+            Application.RemoveMessageFilter(this);
             link.Dispose();
             // 记下窗口的位置和大小；最大化 / 最小化着关的，记的是还原之后的那个框
             Rectangle r = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
@@ -284,6 +311,7 @@ namespace zgkk_sp_simulator
             loading = true;
             model.Kind = settings.Kind;
             BenchSetup setup = settings.Of(model.Kind);
+            mults = setup.Mult;
             model.P = setup.P;
             rows = setup.Rows;
             model.ResetAll();
@@ -403,23 +431,27 @@ namespace zgkk_sp_simulator
                 if (d.Group != group)
                 {
                     group = d.Group;
-                    int h = paramGrid.Rows.Add(group, "", "");
+                    int h = paramGrid.Rows.Add(group, "", "", "", "", "");
                     paramRows.Add(null);
                     DataGridViewRow hr = paramGrid.Rows[h];
+                    NoStepButtons(hr);
                     hr.ReadOnly = true;
                     hr.DefaultCellStyle.BackColor = hr.DefaultCellStyle.SelectionBackColor = Color.FromArgb(228, 231, 235);
                     hr.DefaultCellStyle.SelectionForeColor = Color.Black;
                     hr.DefaultCellStyle.Font = new Font(Font, FontStyle.Bold);
                 }
-                int i = paramGrid.Rows.Add(d.IsDy ? model.ActName(ActOf(d)) : d.Name, "", d.Unit == "P" ? model.PressureUnit : d.Unit);
+                int i = paramGrid.Rows.Add(d.IsDy ? model.ActName(ActOf(d)) : d.Name, "－", "", "＋", "", d.Unit == "P" ? model.PressureUnit : d.Unit);
+                if (!d.IsDy) paramGrid.Rows[i].Cells[MultCol] = MultCell(d);
                 paramRows.Add(d);
                 if (d.IsDy)
                 {
                     var cell = new DataGridViewComboBoxCell { FlatStyle = FlatStyle.Flat };
                     cell.Items.Add("不用");
                     for (int n = 1; n <= 8; n++) cell.Items.Add("DY" + n);
-                    paramGrid.Rows[i].Cells[1] = cell;
+                    paramGrid.Rows[i].Cells[ValCol] = cell;
+                    NoStepButtons(paramGrid.Rows[i]);   // 下拉本来就能用鼠标选
                 }
+                else StepTip(i);
                 ShowParam(i);
             }
             paramGrid.ClearSelection();
@@ -431,15 +463,17 @@ namespace zgkk_sp_simulator
         {
             ParamDef d = paramRows[row];
             double v = model.P[d.Key];
-            paramGrid.Rows[row].Cells[1].Value = d.IsDy ? (v >= 1 && v <= 8 ? "DY" + (int)v : "不用") : v.ToString("0.######", CultureInfo.InvariantCulture);
+            paramGrid.Rows[row].Cells[ValCol].Value = d.IsDy ? (v >= 1 && v <= 8 ? "DY" + (int)v : "不用") : v.ToString("0.######", CultureInfo.InvariantCulture);
         }
 
         private void paramGrid_CellValueChanged(object sender, DataGridViewCellEventArgs e)
         {
-            if (loading || e.RowIndex < 0 || e.ColumnIndex != 1) return;
+            if (loading || e.RowIndex < 0) return;
+            if (e.ColumnIndex == MultCol) { MultChanged(e.RowIndex); return; }
+            if (e.ColumnIndex != ValCol) return;
             ParamDef d = paramRows[e.RowIndex];
             if (d == null) return;
-            string text = Convert.ToString(paramGrid.Rows[e.RowIndex].Cells[1].Value).Trim();
+            string text = Convert.ToString(paramGrid.Rows[e.RowIndex].Cells[ValCol].Value).Trim();
             double v;
             if (d.IsDy)
             {
@@ -466,11 +500,114 @@ namespace zgkk_sp_simulator
             dirty = true;
         }
 
+        // ---------- 参数表的【－】【＋】 ----------
+        // 列：名称 | － | 值 | ＋ | 倍数 | 单位。点一下就在值上加 / 减「倍数」这么多，跟参数是什么无关；
+        // 按住不放过 0.4 秒开始按同样的量连续改。每一行的倍数各记各的，存在 bench_settings.json（三种台子各一份）
+
+        const int MinusCol = 1, ValCol = 2, PlusCol = 3, MultCol = 4;
+        static readonly double[] MultChoices = { 0.1, 1, 10, 100, 1000 };
+        readonly Timer repeat = new Timer();
+        int repeatRow = -1, repeatDir;
+        Dictionary<string, double> mults = new Dictionary<string, double>();
+
+        static string MultLabel(double m) { return m.ToString("0.#", CultureInfo.InvariantCulture); }
+
+        DataGridViewComboBoxCell MultCell(ParamDef d)
+        {
+            var c = new DataGridViewComboBoxCell { FlatStyle = FlatStyle.Flat };
+            foreach (double m in MultChoices) c.Items.Add(MultLabel(m));
+            c.Value = MultLabel(MultOf(d));
+            return c;
+        }
+
+        // 没选过、或者记的是旧版本的选项（2、5、50），按 1
+        double MultOf(ParamDef d) { double m; return d != null && mults.TryGetValue(d.Key, out m) && MultChoices.Contains(m) ? m : 1; }
+
+        void StepTip(int row)
+        {
+            string tip = "－＋ 点一下加减 " + MultLabel(MultOf(paramRows[row])) + "，右边下拉选；按住不放连续改";
+            foreach (int c in new[] { MinusCol, ValCol, PlusCol, MultCol }) paramGrid.Rows[row].Cells[c].ToolTipText = tip;
+        }
+
+        void MultChanged(int row)
+        {
+            ParamDef d = paramRows[row];
+            if (d == null || d.IsDy) return;
+            string text = Convert.ToString(paramGrid.Rows[row].Cells[MultCol].Value);
+            int idx = Array.FindIndex(MultChoices, x => MultLabel(x) == text);
+            if (idx < 0) return;
+            mults[d.Key] = MultChoices[idx];
+            StepTip(row);
+            dirty = true;
+            ShowStatus("「" + d.Name + "」－＋ 一次加减 " + text, false);
+        }
+
+        void AddStepColumns()
+        {
+            Func<string, DataGridViewButtonColumn> col = name => new DataGridViewButtonColumn
+            {
+                Name = name, Width = 28, FlatStyle = FlatStyle.Flat, SortMode = DataGridViewColumnSortMode.NotSortable,
+                DefaultCellStyle = { Alignment = DataGridViewContentAlignment.MiddleCenter, Font = new Font(Font, FontStyle.Bold) },
+            };
+            paramGrid.Columns.Insert(MinusCol, col("pMinus"));
+            paramGrid.Columns.Insert(PlusCol, col("pPlus"));
+            var mc = new DataGridViewComboBoxColumn { Name = "pMult", Width = 60, FlatStyle = FlatStyle.Flat, SortMode = DataGridViewColumnSortMode.NotSortable };
+            paramGrid.Columns.Insert(MultCol, mc);
+            pName.Width = 124;
+            pValue.Width = 66;
+            paramGrid.CellMouseDown += paramGrid_CellMouseDown;
+            paramGrid.CellMouseUp += (s, e) => repeat.Stop();
+            paramGrid.MouseLeave += (s, e) => repeat.Stop();
+            repeat.Tick += (s, e) =>
+            {
+                repeat.Interval = 80;
+                if (!StepParam(repeatRow, repeatDir)) repeat.Stop();
+            };
+        }
+
+        // 分组标题行、继电器下拉行不要按钮：换成空的、只读的格子
+        static void NoStepButtons(DataGridViewRow r)
+        {
+            foreach (int c in new[] { MinusCol, PlusCol, MultCol })
+            {
+                r.Cells[c] = new DataGridViewTextBoxCell { Value = "" };
+                r.Cells[c].ReadOnly = true;
+            }
+        }
+
+        private void paramGrid_CellMouseDown(object sender, DataGridViewCellMouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left || e.RowIndex < 0 || (e.ColumnIndex != MinusCol && e.ColumnIndex != PlusCol)) return;
+            if (!(paramGrid.Rows[e.RowIndex].Cells[e.ColumnIndex] is DataGridViewButtonCell)) return;
+            paramGrid.EndEdit();   // 值那一格正在敲的先算数，再在它上面加减
+            repeatRow = e.RowIndex;
+            repeatDir = e.ColumnIndex == PlusCol ? 1 : -1;
+            if (!StepParam(repeatRow, repeatDir)) return;
+            repeat.Interval = 400;
+            repeat.Start();
+        }
+
+        // 这一行的参数加（dir=1）/ 减（dir=-1）选定的倍数；到了 0 的下限返回 false（不用再连续按了）
+        bool StepParam(int row, int dir)
+        {
+            if (row < 0 || row >= paramRows.Count) return false;
+            ParamDef d = paramRows[row];
+            if (d == null || d.IsDy) return false;
+            double v = Math.Round(model.P[d.Key] + dir * MultOf(d), 6);   // 去掉 0.1+0.2 那种尾巴
+            bool floor = !d.AllowNegative && v <= 0;
+            if (floor) v = 0;
+            if (v == model.P[d.Key]) return false;
+            model.P[d.Key] = v;
+            loading = true; ShowParam(row); loading = false;
+            dirty = true;
+            return !floor;
+        }
+
         // 下拉和勾选框一改就算数，不用等光标离开那一格
         private void grid_CurrentCellDirtyStateChanged(object sender, EventArgs e)
         {
             var g = (DataGridView)sender;
-            if (g.IsCurrentCellDirty && !(g.CurrentCell is DataGridViewTextBoxCell)) g.CommitEdit(DataGridViewDataErrorContexts.Commit);
+            if (g.IsCurrentCellDirty && !(g.CurrentCell is DataGridViewTextBoxCell) && !(g.CurrentCell is DataGridViewButtonCell)) g.CommitEdit(DataGridViewDataErrorContexts.Commit);
         }
 
         private void grid_DataError(object sender, DataGridViewDataErrorEventArgs e) { e.ThrowException = false; }
@@ -526,7 +663,7 @@ namespace zgkk_sp_simulator
         void StyleChanRow(int i)
         {
             ChanRow r = rows[i];
-            bool noFrom = r.Kind == ChanKind.BubbleCount || r.Kind == ChanKind.BubbleReset;
+            bool noFrom = r.Kind == ChanKind.BubbleCount || r.Kind == ChanKind.BubbleReset || r.Kind == ChanKind.None;
             foreach (int col in new[] { 2, 3 })
             {
                 bool off = col == 2 ? noFrom : !r.HasRange;
@@ -535,23 +672,56 @@ namespace zgkk_sp_simulator
                 c.Style.BackColor = off ? Color.FromArgb(240, 240, 240) : Color.White;
                 c.Style.ForeColor = off ? Color.FromArgb(240, 240, 240) : Color.Black;
             }
+            chanGrid.Rows[i].Cells[7].ReadOnly = r.Kind == ChanKind.BubbleReset || r.Kind == ChanKind.None;   // 置零只回 1 字节 00、「-」固定回 00 00，都没有可改的值
         }
 
         private void chanGrid_CellValueChanged(object sender, DataGridViewCellEventArgs e)
         {
-            if (loading || e.RowIndex < 0 || e.RowIndex >= rows.Count || e.ColumnIndex > 5) return;
+            if (loading || e.RowIndex < 0 || e.RowIndex >= rows.Count || (e.ColumnIndex > 5 && e.ColumnIndex != 7)) return;
             ChanRow r = rows[e.RowIndex];
             DataGridViewRow g = chanGrid.Rows[e.RowIndex];
             string text = Convert.ToString(g.Cells[e.ColumnIndex].Value).Trim();
             double v;
             switch (e.ColumnIndex)
             {
+                case 7:
+                    // 手改原始值 = 改一次，不锁：能写回模型的就换算成物理量改模型，之后从这个值接着算；
+                    // 位移 / 流量 / 声音写不回去，先回着这个值，阀门一动就恢复。空着或填错就当没改
+                    {
+                        int iv;
+                        if (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv) || iv < 0 || iv > 0xFFFF)
+                        {
+                            if (text.Length > 0) ShowStatus("原始值要填 0~65535 的整数", true);
+                            r.Manual = null;
+                            return;
+                        }
+                        string what = "通道 " + r.Op + " 原始值改成 " + iv;
+                        switch (r.Kind)
+                        {
+                            case ChanKind.Pressure: model.SetPressure(r.FromRaw(iv)); break;
+                            case ChanKind.Hydraulic: model.SetHydraulic(r.FromRaw(iv)); break;
+                            case ChanKind.Temp: model.SetTemp(r.FromRaw(iv)); break;
+                            case ChanKind.BubbleCount: model.SetBubbles(iv); break;
+                            case ChanKind.Fixed:
+                                r.From = iv;
+                                loading = true; g.Cells[2].Value = Num(iv); loading = false;
+                                ShowStatus(what, false);
+                                break;
+                            case ChanKind.BubbleReset:
+                            case ChanKind.None: return;
+                            default:
+                                r.Manual = iv; r.ManualBase = r.Value(model);
+                                ShowStatus(what + "，阀门一动就恢复跟模型走", false);
+                                break;
+                        }
+                    }
+                    break;
                 case 0:
                     r.Op = text.ToUpperInvariant();
                     if (r.OpCode < 0 || r.OpCode > 0xFF) ShowStatus("命令码要填两位十六进制，比如 02、0A", true);
                     else if (r.OpCode == 0x11 || r.OpCode == 0x12) ShowStatus("11 和 12 是读写继电器的命令，不能当通道用", true);
                     break;
-                case 1: r.Kind = (ChanKind)Math.Max(0, Array.IndexOf(ChanRow.KindNames, text)); StyleChanRow(e.RowIndex); break;
+                case 1: r.Kind = (ChanKind)Math.Max(0, Array.IndexOf(ChanRow.KindNames, text)); r.Manual = null; StyleChanRow(e.RowIndex); break;
                 case 2:
                 case 3:
                     if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out v))
@@ -570,7 +740,7 @@ namespace zgkk_sp_simulator
 
         private void btnAddRow_Click(object sender, EventArgs e)
         {
-            rows.Add(new ChanRow { Op = "0C", Kind = ChanKind.Fixed });
+            rows.Add(new ChanRow { Op = "0C", Kind = ChanKind.None });   // 新加的行先不接东西，自己再选
             loading = true; BuildChanGrid(); loading = false;
             dirty = true;
         }
@@ -593,24 +763,50 @@ namespace zgkk_sp_simulator
             {
                 ChanRow r = rows[i];
                 int raw = r.Raw(model, jitter, rnd);
+                bool manual = r.IsManual;   // Raw() 里阀门动了会把它清掉，所以放在后面取
                 int op = r.OpCode;
                 // 同一个命令码写了两行，前面那一行算数
                 if (op >= 0 && op != 0x11 && op != 0x12 && !table.ContainsKey(op))
                     table[op] = new Reply { Raw = Math.Max(0, raw), Silent = raw < 0, BubbleCount = r.Kind == ChanKind.BubbleCount, BubbleReset = r.Kind == ChanKind.BubbleReset };
 
-                string value = r.Kind == ChanKind.Fixed || r.Kind == ChanKind.BubbleReset ? "—"
+                string value = manual ? "手改的值（阀门一动就恢复）"
+                    : r.Kind == ChanKind.Fixed || r.Kind == ChanKind.BubbleReset || r.Kind == ChanKind.None ? "—"
                     : r.Kind == ChanKind.Pressure ? ShowP(r.Value(model))
                     : r.Value(model).ToString(r.Kind == ChanKind.BubbleCount ? "0" : r.Kind == ChanKind.Lift ? "0.00" : "0.0") + " " + r.Unit(model);
-                bool over = r.OverRange(model);
+                bool over = !manual && r.OverRange(model);
                 if (over) value += "  超量程";
                 string bytes = raw < 0 ? "" : r.Kind == ChanKind.BubbleReset ? "00" : (raw >> 8).ToString("X2") + " " + (raw & 0xFF).ToString("X2");
                 DataGridViewRow g = chanGrid.Rows[i];
-                SetCell(g.Cells[6], value, over ? Color.Red : Color.Black);
-                SetCell(g.Cells[7], raw < 0 ? "（不回）" : raw.ToString(), r.Fault == ChanFault.Ok ? Color.Black : Color.Red);
+                SetCell(g.Cells[6], value, manual ? Color.RoyalBlue : over ? Color.Red : Color.Black);
+                // 正在手改这一格时别拿算出来的值把人正在敲的字盖掉
+                bool editingRaw = chanGrid.IsCurrentCellInEditMode && chanGrid.CurrentCell != null
+                    && chanGrid.CurrentCell.RowIndex == i && chanGrid.CurrentCell.ColumnIndex == 7;
+                if (!editingRaw)
+                    SetCell(g.Cells[7], raw < 0 ? "（不回）" : raw.ToString(), manual ? Color.RoyalBlue : r.Fault == ChanFault.Ok ? Color.Black : Color.Red);
                 SetCell(g.Cells[8], bytes, Color.Black);
+                // 刚收到这一路的命令：命令码、接的是两格亮绿
+                bool hot = op >= 0 && op <= 0xFF && DateTime.UtcNow.Ticks - System.Threading.Interlocked.Read(ref link.LastRx[op]) < RxFlashTicks;
+                foreach (int c in new[] { 0, 1 })
+                {
+                    DataGridViewCellStyle st = g.Cells[c].Style;
+                    Color want = hot ? Color.LimeGreen : Color.Empty;
+                    if (st.BackColor != want) { st.BackColor = want; st.SelectionBackColor = hot ? Color.LimeGreen : Color.Empty; }
+                }
             }
             link.Table = table;
             link.DelayMs = Math.Max(0, (int)model.P["delay"]);
+        }
+
+        const long RxFlashTicks = 600 * TimeSpan.TicksPerMillisecond;   // 收到一次亮多久
+        readonly Dictionary<int, DateTime> unknownWarned = new Dictionary<int, DateTime>();
+
+        // 收到通道表里没有的命令码：红字提醒，同一个命令码 3 秒内只提醒一次（校验台是轮询的，不然一直刷）
+        void WarnUnknown(int op)
+        {
+            DateTime last;
+            if (unknownWarned.TryGetValue(op, out last) && (DateTime.Now - last).TotalSeconds < 3) return;
+            unknownWarned[op] = DateTime.Now;
+            ShowStatus("收到通道表里没有的命令 " + op.ToString("X2") + "，回了 00 00", true);
         }
 
         static void SetCell(DataGridViewCell c, string text, Color color)
@@ -661,10 +857,12 @@ namespace zgkk_sp_simulator
             lblState.Text = model.Open ? "阀门 开启" : "阀门 关闭";
             lblState.BackColor = model.Open ? Color.OrangeRed : Color.Gainsboro;
             lblState.ForeColor = model.Open ? Color.White : Color.Black;
-            string rate = model.BubblesPerMin > 0.05 ? "（约 " + model.BubblesPerMin.ToString("0") + " 个/分）" : "";
+            double drop = model.LeakDropPaPerMin;
+            string rate = model.BubblesPerMin > 0.05 ? "（" + model.BubblesPerMin.ToString("0.#") + " 个/分，压降 "
+                + (drop >= 1000 ? (drop / 1000).ToString("0.###") + " kPa/分" : drop.ToString(drop >= 10 ? "0.#" : "0.###") + " Pa/分") + "）" : "";
             lblSecond.Text = (model.IsOffline ? "液压 " + model.Hydraulic.ToString("0.0") + " MPa      " : "")
                 + "位移 " + model.Lift.ToString("0.00") + " mm      流量 " + model.Flow.ToString(model.Flow < 10 ? "0.00" : "0") + " m³/h      声音 " + model.Sound.ToString("0")
-                + " dB      气体温度 " + model.TempC.ToString("0.0") + " ℃      气泡 " + model.Bubbles + " 个" + rate + "      已起跳 " + model.Pops + " 次";
+                + " dB      出口温度 " + model.OutletTempC.ToString("0.0") + " ℃      腔体气温 " + model.TempC.ToString("0.0") + " ℃      气泡 " + model.Bubbles + " 个" + rate + "      已起跳 " + model.Pops + " 次";
             lblTraffic.Text = link.IsOpen ? "收 " + link.Received + "  发 " + link.Sent : "串口没连";
         }
 

@@ -316,7 +316,7 @@
             this.leftPanel.Location = new System.Drawing.Point(0, 36);
             this.leftPanel.Name = "leftPanel";
             this.leftPanel.Padding = new System.Windows.Forms.Padding(6, 6, 3, 6);
-            this.leftPanel.Size = new System.Drawing.Size(304, 705);
+            this.leftPanel.Size = new System.Drawing.Size(426, 705);
             this.leftPanel.TabIndex = 1;
             // 
             // paramGrid
@@ -484,10 +484,10 @@
             // cRaw
             // 
             this.cRaw.HeaderText = "回的原始值";
+            this.cRaw.ToolTipText = "可以手改：压力、液压、温度、气泡数、固定值改了就从这个值接着算；位移、流量、声音先回手改的值，阀门一动就恢复";
             this.cRaw.Name = "cRaw";
-            this.cRaw.ReadOnly = true;
             this.cRaw.SortMode = System.Windows.Forms.DataGridViewColumnSortMode.NotSortable;
-            this.cRaw.Width = 90;
+            this.cRaw.Width = 130;
             // 
             // cBytes
             // 

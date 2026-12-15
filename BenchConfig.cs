@@ -9,7 +9,8 @@ using System.Runtime.Serialization.Json;
 namespace zgkk_sp_simulator
 {
     // 一个命令码上接的是什么
-    public enum ChanKind { Pressure, Hydraulic, Lift, Flow, Sound, Temp, BubbleCount, BubbleReset, Fixed }
+    // None 加在最后：设置文件里存的是序号，前面的不能动
+    public enum ChanKind { Pressure, Hydraulic, Lift, Flow, Sound, Temp, BubbleCount, BubbleReset, Fixed, None }
 
     // 这一路现在的毛病
     public enum ChanFault { Ok, Zero, Full, Silent, Drift }
@@ -23,14 +24,32 @@ namespace zgkk_sp_simulator
         [DataMember] public double From, To;       // 量程；固定值那一行 From 就是要回的数
         [DataMember] public bool Invert;           // 校验台把这只传感器当「翻转」读：满值 - 读数
         [DataMember] public ChanFault Fault = ChanFault.Ok;
+        // 位移 / 流量 / 声音是每一拍按阀门状态算的，手改的原始值没法写回模型：先回手改的值，
+        // 模型里这一路的值一变（阀门动了）就自己清掉，接着跟模型。不存盘。
+        // 其余的（压力、液压、温度、气泡数、固定值）手改时直接改模型，用不到这个
+        public int? Manual;
+        public double ManualBase;
 
         public const int RawMax = 32767;
 
-        public static readonly string[] KindNames = { "校验压力", "液压压力", "位移", "流量计", "声音", "温度计", "气泡计数", "气泡置零", "固定值" };
+        public bool IsManual { get { return Manual.HasValue; } }
+
+        // 手改了原始值之后要不要「先回着、阀门一动就恢复」；其余的直接写进模型
+        public bool HoldsManual { get { return Kind == ChanKind.Lift || Kind == ChanKind.Flow || Kind == ChanKind.Sound; } }
+
+        // 原始值换回物理量：Raw() 的反过来（不算抖动和故障）
+        public double FromRaw(int raw)
+        {
+            if (Invert) raw = RawMax - raw;
+            double f = Math.Max(0, Math.Min(1, (double)raw / RawMax));
+            return From + f * (To - From);
+        }
+
+        public static readonly string[] KindNames = { "校验压力", "液压压力", "位移", "流量计", "声音", "温度计", "气泡计数", "气泡置零", "固定值", "-" };   // "-" = 这个命令码不接东西
         public static readonly string[] FaultNames = { "正常", "断线（回 0）", "顶到满值", "不回包", "零点漂了 +2%" };
 
         public int OpCode { get { int v; return int.TryParse(Op, NumberStyles.HexNumber, null, out v) ? v : -1; } }
-        public bool HasRange { get { return Kind != ChanKind.BubbleCount && Kind != ChanKind.BubbleReset && Kind != ChanKind.Fixed; } }
+        public bool HasRange { get { return Kind != ChanKind.BubbleCount && Kind != ChanKind.BubbleReset && Kind != ChanKind.Fixed && Kind != ChanKind.None; } }
 
         public string Unit(BenchModel m)
         {
@@ -56,7 +75,7 @@ namespace zgkk_sp_simulator
                 case ChanKind.Lift: return m.Lift;
                 case ChanKind.Flow: return m.Flow;
                 case ChanKind.Sound: return m.Sound;
-                case ChanKind.Temp: return m.TempC;
+                case ChanKind.Temp: return m.OutletTempC;
                 case ChanKind.BubbleCount: return m.Bubbles;
                 default: return 0;
             }
@@ -72,7 +91,14 @@ namespace zgkk_sp_simulator
         // 回给校验台的原始值；-1 = 这一路不回包。换算是校验台那边线性换算的反过来，见 zgkk docs/数采板通信协议.md
         public int Raw(BenchModel m, int jitter, Random rnd)
         {
+            if (Manual.HasValue)
+            {
+                // 模型里这一路的值变了（阀门动了）就放掉手改的值
+                if (Math.Abs(Value(m) - ManualBase) <= Math.Abs(To - From) * 1e-4) return Clamp16(Manual.Value);
+                Manual = null;
+            }
             if (Fault == ChanFault.Silent) return -1;
+            if (Kind == ChanKind.None) return 0;   // 不接东西：回 00 00，跟通道表里没有的命令码一样
             if (Kind == ChanKind.Fixed) return Clamp16((int)Math.Round(From));
             if (Kind == ChanKind.BubbleReset) return 0;
             if (Kind == ChanKind.BubbleCount) return Clamp16(m.Bubbles);
@@ -93,6 +119,7 @@ namespace zgkk_sp_simulator
     {
         public string Group, Key, Name, Unit;
         public Func<BenchModel, bool> For;
+        public bool AllowNegative;
         public bool IsDy { get { return Key.StartsWith("dy_"); } }
     }
 
@@ -102,6 +129,8 @@ namespace zgkk_sp_simulator
     {
         [DataMember] public Dictionary<string, double> P = new Dictionary<string, double>();
         [DataMember] public List<ChanRow> Rows = new List<ChanRow>();
+        // 参数表每一行【－】【＋】选的倍数，键是参数的键；没记过的是 1 倍
+        [DataMember] public Dictionary<string, double> Mult = new Dictionary<string, double>();
     }
 
     // 整个程序存在 bench_settings.json 里的东西：三种台子各一份，加上上次用的台子 / 模式 / 单位 / 串口
@@ -151,6 +180,7 @@ namespace zgkk_sp_simulator
             foreach (KeyValuePair<string, double> d in BenchConfig.DefaultParams(kind))
                 if (!s.P.ContainsKey(d.Key)) s.P[d.Key] = d.Value;
             if (s.Rows == null || s.Rows.Count == 0) s.Rows = BenchConfig.DefaultRows(kind);
+            if (s.Mult == null) s.Mult = new Dictionary<string, double>();   // 旧的 json 里没有这一项
             return s;
         }
 
@@ -176,10 +206,11 @@ namespace zgkk_sp_simulator
 
         static bool Any(BenchModel m) { return true; }
         static bool Offline(BenchModel m) { return m.IsOffline; }
+        static bool Safety(BenchModel m) { return !m.IsBreath; }
 
-        static ParamDef D(string group, string key, string name, string unit, Func<BenchModel, bool> f = null)
+        static ParamDef D(string group, string key, string name, string unit, Func<BenchModel, bool> f = null, bool neg = false)
         {
-            return new ParamDef { Group = group, Key = key, Name = name, Unit = unit, For = f ?? Any };
+            return new ParamDef { Group = group, Key = key, Name = name, Unit = unit, For = f ?? Any, AllowNegative = neg };
         }
 
         // 参数表的全部行。单位写 "P" 的跟着台子走（MPa / Pa）
@@ -195,14 +226,17 @@ namespace zgkk_sp_simulator
             D("被测阀门", "reseat", "回座压力", "P"),
             D("被测阀门", "dValve", "开启后的通径", "mm"),
             D("被测阀门", "lift", "开启高度", "mm"),
-            D("被测阀门", "bubN", "密封压力下的气泡", "个/分"),
+            D("被测阀门", "bubN", "泄漏程度", "个/分"),
             D("被测阀门", "sealPct", "密封压力", "% 整定"),
             D("被测阀门", "bubVol", "一个气泡的体积", "cm³"),
+            // 温度判开用：蒸汽填 180 这类、液氮填 -196，填成和环境温度一样就是空气（温度不变）
+            D("被测阀门", "mediumT", "排放介质温度", "℃", Safety, true),
+            D("被测阀门", "tRise", "出口温度响应", "秒", Safety),
             D("继电器分工", BenchModel.DyKey(Act.Supply), "给压", ""),
             D("继电器分工", BenchModel.DyKey(Act.Vent), "泄压", ""),
             D("继电器分工", BenchModel.DyKey(Act.Clamp), "夹紧（液压输出）", "", Offline),
             D("继电器分工", BenchModel.DyKey(Act.Release), "松开（液压回油）", "", Offline),
-            D("环境和干扰", "tAmb", "环境温度", "℃"),
+            D("环境和干扰", "tAmb", "环境温度", "℃", null, true),
             D("环境和干扰", "sBase", "环境噪声", "dB"),
             D("环境和干扰", "jitter", "读数抖动", "±个数"),
             D("环境和干扰", "delay", "回包延迟", "ms"),
@@ -221,6 +255,7 @@ namespace zgkk_sp_simulator
                 { "set", br ? 1500 : 1.0 }, { "reseat", br ? 1200 : 0.9 }, { "dValve", br ? 20 : 6 }, { "lift", 4 },
                 { "bubN", 0 }, { "sealPct", 90 }, { "bubVol", 0.3 },
                 { BenchModel.DyKey(Act.Supply), 1 }, { BenchModel.DyKey(Act.Vent), 2 }, { BenchModel.DyKey(Act.Clamp), 3 }, { BenchModel.DyKey(Act.Release), 4 },
+                { "mediumT", 25 }, { "tRise", 1 },
                 { "tAmb", 25 }, { "sBase", 45 }, { "jitter", 0 }, { "delay", 0 }, { "safeP", 0.01 },
             };
         }
@@ -241,7 +276,8 @@ namespace zgkk_sp_simulator
             {
                 R("02", ChanKind.Pressure, 0, 1), R("05", ChanKind.Pressure, 0, 2.5), R("06", ChanKind.Pressure, 0, 6), R("07", ChanKind.Pressure, 0, 16),
                 R("04", ChanKind.Lift, 0, 5), R("09", ChanKind.BubbleCount), R("10", ChanKind.BubbleReset),
-                R("0A", ChanKind.Sound, 30, 130), R("0B", ChanKind.Temp, -50, 150),
+                // 声音、温度的量程跟校验台 Sensor_sound（30~130 dB）、Sensor_temperature（-50~200 ℃）一样
+                R("0A", ChanKind.Sound, 30, 130), R("0B", ChanKind.Temp, -50, 200),
             };
             if (kind == BenchKind.SafetyOffline) rows.Insert(4, R("08", ChanKind.Hydraulic, 0, 40));
             return rows;

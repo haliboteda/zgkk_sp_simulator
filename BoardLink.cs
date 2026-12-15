@@ -79,6 +79,9 @@ namespace zgkk_sp_simulator
         public Func<int> RelayBits;             // 现在的继电器状态
         public Action<int> RelayWritten;        // 校验台写了继电器
         public Action BubbleZeroed;             // 校验台发了气泡置零
+        public Action<int> UnknownOp;           // 校验台发了通道表里没有的命令码
+        // 每个命令码最后一次收到的时间（DateTime.UtcNow.Ticks），界面拿它让那一行亮一下
+        public readonly long[] LastRx = new long[256];
         public long Received, Sent;             // 收发了多少条，界面上显示用
 
         public bool IsOpen { get { return port != null && port.IsOpen; } }
@@ -148,6 +151,7 @@ namespace zgkk_sp_simulator
                         if (b1 < 0) return;
                     }
                     Interlocked.Increment(ref Received);
+                    Interlocked.Exchange(ref LastRx[b0 & 0xFF], DateTime.UtcNow.Ticks);
                     byte[] tx = Answer(b0, b1);
                     if (tx == null) continue;
                     int delay = DelayMs;
@@ -167,7 +171,7 @@ namespace zgkk_sp_simulator
             if (op == CmdRelayRead) return new[] { (byte)CmdRelayRead, (byte)RelayBits() };
             if (op == CmdRelayWrite) { RelayWritten(arg); return new[] { (byte)CmdRelayWrite, (byte)arg }; }
             Reply r;
-            if (!Table.TryGetValue(op, out r)) return new byte[] { 0, 0 };   // 表里没有的命令码照旧回 00 00
+            if (!Table.TryGetValue(op, out r)) { Action<int> u = UnknownOp; if (u != null) u(op); return new byte[] { 0, 0 }; }   // 表里没有的命令码照旧回 00 00
             if (r.Silent) return null;
             if (r.BubbleReset) { BubbleZeroed(); return new byte[] { 0 }; }
             int raw = r.BubbleCount ? Math.Min(0xFFFF, Bubbles()) : r.Raw;
