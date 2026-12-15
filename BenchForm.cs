@@ -54,11 +54,17 @@ namespace zgkk_sp_simulator
         const double WarnHoldSec = 8;
         int tick;
 
+        // 脚本控制模式：串口应答全由 ScriptBoard 出，物理模型不参与。--script 缺省时这两个都是 null，一切照旧。
+        readonly ScriptOptions scriptOpt;
+        readonly ScriptBoard scriptBoard;
+
         public BenchForm() : this(new string[0]) { }
 
         public BenchForm(string[] args)
         {
             cliArgs = args ?? new string[0];
+            scriptOpt = ScriptOptions.Parse(cliArgs);
+            if (scriptOpt != null) { scriptBoard = new ScriptBoard(scriptOpt); link.Script = scriptBoard; scriptBoard.WriteStatus(true); }
             InitializeComponent();
             AddStepColumns();
             settings = BenchSettings.Load();
@@ -93,6 +99,15 @@ namespace zgkk_sp_simulator
         private void BenchForm_Load(object sender, EventArgs e)
         {
             // 命令行给了串口号就选中它并自动连接（自动化测试这么用），否则选上次用的
+            if (scriptBoard != null)
+            {
+                Text = "ZGKK 校验台模拟器 — 脚本控制";
+                lblModeTip.Text = "脚本控制：串口应答全由 control.json 驱动，状态写回 status.json，这一页只读显示，不用人点。";
+                RefreshPorts(scriptOpt.Port);
+                btnConnect_Click(this, EventArgs.Empty);
+                simTimer.Start();
+                return;
+            }
             string cli = cliArgs.FirstOrDefault(a => a.StartsWith("COM", StringComparison.OrdinalIgnoreCase));
             RefreshPorts(cli != null ? cli.ToUpperInvariant() : settings.Port);
             if (cli != null) btnConnect_Click(this, EventArgs.Empty);
@@ -819,6 +834,7 @@ namespace zgkk_sp_simulator
 
         private void simTimer_Tick(object sender, EventArgs e)
         {
+            if (scriptBoard != null) { ScriptTick(); return; }
             double real = Math.Min(0.25, clock.Elapsed.TotalSeconds);   // 窗口被拖住之类卡了一下，不一口气补回来
             clock.Restart();
             if (!paused)
@@ -841,6 +857,32 @@ namespace zgkk_sp_simulator
             ShowLamps();
             curve.Invalidate();
             if (++tick % 10 == 0 && dirty) { dirty = false; settings.Save(); }
+        }
+
+        // 脚本控制模式的每一拍：重读控制文件、推进压力、写状态、把活值贴到界面上（只读，不需要人点）。
+        // control.stop=true 就关口退出进程。
+        void ScriptTick()
+        {
+            scriptBoard.ReloadControl();
+            if (scriptBoard.Stop)
+            {
+                simTimer.Stop();
+                link.Close();
+                ShowStatus("control.stop=true，退出", false);
+                BeginInvoke(new Action(() => { try { Close(); } catch { } Application.Exit(); }));
+                return;
+            }
+            scriptBoard.Tick();
+            scriptBoard.WriteStatus();          // 节流到 0.2s，继电器一变强写
+
+            lblPressure.Text = "脚本控制  压力 ADC " + scriptBoard.Adc;
+            lblState.Text = "mode " + (scriptBoard.Mode ?? "");
+            lblState.BackColor = Color.Gainsboro; lblState.ForeColor = Color.Black;
+            var bits = "";
+            for (int b = 4; b >= 0; b--) bits += ((scriptBoard.RelayBits >> b) & 1) == 1 ? '1' : '0';
+            lblSecond.Text = "继电器 " + bits + "(DY5..DY1)      液压 ADC " + scriptBoard.HydAdc
+                + "      气泡 " + scriptBoard.BubbleCount + "      命令数 " + scriptBoard.CmdCount;
+            lblTraffic.Text = link.IsOpen ? "收 " + link.Received + "  发 " + link.Sent : "串口没连";
         }
 
         // 按顶上选的单位显示一个压力（呼吸阀一律 Pa）

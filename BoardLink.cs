@@ -73,6 +73,9 @@ namespace zgkk_sp_simulator
         SerialPort port;
         bool lastWasRelayRead;
 
+        // 不为 null = 脚本控制模式：收发完全走 board_sim 的成帧/应答规则，不碰上面那张 Table。
+        public volatile ScriptBoard Script;
+
         public volatile Dictionary<int, Reply> Table = new Dictionary<int, Reply>();
         public volatile int DelayMs;
         public Func<int> Bubbles;               // 现在的气泡数
@@ -133,6 +136,7 @@ namespace zgkk_sp_simulator
         void OnData(object sender, SerialDataReceivedEventArgs e)
         {
             SerialPort sp = (SerialPort)sender;
+            if (Script != null) { OnDataScript(sp); return; }
             try
             {
                 while (sp.IsOpen && sp.BytesToRead > 0)
@@ -162,6 +166,50 @@ namespace zgkk_sp_simulator
             }
             catch (TimeoutException) { }
             catch (InvalidOperationException) { }   // 读到一半口被关了
+            catch (System.IO.IOException) { }
+        }
+
+        // 脚本控制模式的收发：1:1 复刻 board_sim.read_command + handle。
+        // 单字节命令立即应答；0x11 后面紧跟字节 -> 整条丢掉不回（11 00 不回）；0x12 要等齐第二字节。
+        void OnDataScript(SerialPort sp)
+        {
+            ScriptBoard sb = Script;
+            try
+            {
+                while (sp.IsOpen && sp.BytesToRead > 0)
+                {
+                    int b0 = sp.ReadByte();
+                    if (b0 < 0) return;
+                    if (b0 == 0x00) continue;                       // 单独的 00 不是命令，丢掉
+                    byte[] frame;
+                    if (b0 == CmdRelayRead)
+                    {
+                        Thread.Sleep(20);                           // 等后面的填充字节（现场板子 11 00）
+                        if (sp.IsOpen && sp.BytesToRead > 0) { try { sp.DiscardInBuffer(); } catch { } continue; }
+                        frame = new byte[] { (byte)CmdRelayRead };
+                    }
+                    else if (b0 == CmdRelayWrite)
+                    {
+                        sp.ReadTimeout = 1000;                      // 两字节分两次到达也等得住
+                        int b1;
+                        try { b1 = sp.ReadByte(); } catch (TimeoutException) { continue; }
+                        if (b1 < 0) return;
+                        frame = new byte[] { CmdRelayWrite, (byte)b1 };
+                    }
+                    else frame = new byte[] { (byte)b0 };
+
+                    Interlocked.Increment(ref Received);
+                    Interlocked.Exchange(ref LastRx[frame[0] & 0xFF], DateTime.UtcNow.Ticks);
+                    int cmd = frame.Length == 2 ? (frame[0] << 8) | frame[1] : frame[0];
+                    sb.CmdCount++;
+                    sb.ReloadControl();                             // 收到命令前重读，改了立刻生效
+                    byte[] tx = sb.Handle(cmd);
+                    if (tx != null) { sp.Write(tx, 0, tx.Length); Interlocked.Increment(ref Sent); }
+                    sb.WriteStatus();
+                }
+            }
+            catch (TimeoutException) { }
+            catch (InvalidOperationException) { }
             catch (System.IO.IOException) { }
         }
 

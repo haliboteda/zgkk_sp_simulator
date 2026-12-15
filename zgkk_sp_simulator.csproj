@@ -65,6 +65,8 @@
     </Compile>
     <Compile Include="BenchModel.cs" />
     <Compile Include="BoardLink.cs" />
+    <Compile Include="ScriptBoard.cs" />
+    <Compile Include="MiniJson.cs" />
     <Compile Include="Channel.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="ChannelsForm.cs">
