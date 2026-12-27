@@ -59,30 +59,33 @@ namespace zgkk_sp_simulator
         public int Raw;             // 2 字节的值，高字节在前
         public bool Silent;         // 这一路不回包
         public bool BubbleCount;    // 回当时的气泡数（置零之后马上读也要是 0，所以不用表里的旧值）
+        public string Text = "";    // 接的是什么、现在多少，写进核对记录
         public bool BubbleReset;    // 气泡置零：回 1 个字节 00
     }
 
     // 占着串口、按数采板的协议应答校验台。协议见 zgkk docs/数采板通信协议.md：
     // 传感器是单字节命令码、回 2 字节；0x11 读继电器回 11 + 状态；0x12 xx 写继电器回 12 + 状态；
-    // 气泡置零回 1 字节。校验台读继电器发的是「11 00」，紧跟在 0x11 后面的 00 是填充，不是命令。
+    // 气泵 0x31 / 0x32 是两字节命令、0x33 查状态回 4 字节，交给 PumpUnit。气泡置零回 1 字节。发来的每一条都过一遍 CmdAudit。
     public class BoardLink : IDisposable
     {
         const int CmdRelayRead = 0x11, CmdRelayWrite = 0x12;
         const int FrameGapMs = 100;   // 0x12 后面等数据字节的上限；9600 波特一个字节约 1 ms
 
         SerialPort port;
-        bool lastWasRelayRead;
+        public CmdAudit Audit = new CmdAudit(null);
+        public long LastCommand;                // 最后一条命令的时间（DateTime.UtcNow.Ticks），0 = 还没收到过
 
         // 不为 null = 脚本控制模式：收发完全走 board_sim 的成帧/应答规则，不碰上面那张 Table。
         public volatile ScriptBoard Script;
 
         public volatile Dictionary<int, Reply> Table = new Dictionary<int, Reply>();
         public volatile int DelayMs;
+        public volatile RelayFault Fault;       // 继电器的毛病，这里只管「回得不对」的两种，阀不动作的在 BenchModel
+        public Func<int, int, CmdRecord, byte[]> PumpCommand;   // 气泵命令（命令码、第二字节）→ 应答
         public Func<int> Bubbles;               // 现在的气泡数
         public Func<int> RelayBits;             // 现在的继电器状态
-        public Action<int> RelayWritten;        // 校验台写了继电器
+        public Action<int, CmdRecord> RelayWritten;   // 校验台写了继电器；做得不对的地方记进这条记录
         public Action BubbleZeroed;             // 校验台发了气泡置零
-        public Action<int> UnknownOp;           // 校验台发了通道表里没有的命令码
         // 每个命令码最后一次收到的时间（DateTime.UtcNow.Ticks），界面拿它让那一行亮一下
         public readonly long[] LastRx = new long[256];
         public long Received, Sent;             // 收发了多少条，界面上显示用
@@ -103,6 +106,8 @@ namespace zgkk_sp_simulator
                     var p = new SerialPort(name, 9600, Parity.None, 8, StopBits.One);
                     p.Open();
                     p.DataReceived += OnData;
+                    p.ErrorReceived += OnError;
+                    LastCommand = 0;
                     port = p;
                     return null;
                 }
@@ -118,7 +123,7 @@ namespace zgkk_sp_simulator
         public void Close()
         {
             if (port == null) return;
-            try { port.DataReceived -= OnData; if (port.IsOpen) port.Close(); } catch { }
+            try { port.DataReceived -= OnData; port.ErrorReceived -= OnError; if (port.IsOpen) port.Close(); } catch { }
             port = null;
         }
 
@@ -136,32 +141,36 @@ namespace zgkk_sp_simulator
         void OnData(object sender, SerialDataReceivedEventArgs e)
         {
             SerialPort sp = (SerialPort)sender;
-            if (Script != null) { OnDataScript(sp); return; }
+            ScriptBoard sb = Script;
             try
             {
                 while (sp.IsOpen && sp.BytesToRead > 0)
                 {
-                    int b0 = sp.ReadByte();
-                    if (b0 < 0) return;
-                    bool pad = lastWasRelayRead && b0 == 0x00;
-                    lastWasRelayRead = b0 == CmdRelayRead;
-                    if (pad) continue;
-                    int b1 = 0;
-                    if (b0 == CmdRelayWrite)
-                    {
-                        // 只来了一个 0x12 就不回，也不能把下一帧的头一个字节吞掉
-                        sp.ReadTimeout = FrameGapMs;
-                        try { b1 = sp.ReadByte(); } catch (TimeoutException) { continue; }
-                        if (b1 < 0) return;
-                    }
+                    byte[] f = ReadFrame(sp, sb != null ? 1000 : FrameGapMs);   // 脚本模式跟 board_sim.py 一样等 1 秒
+                    if (f == null) continue;
                     Interlocked.Increment(ref Received);
-                    Interlocked.Exchange(ref LastRx[b0 & 0xFF], DateTime.UtcNow.Ticks);
-                    byte[] tx = Answer(b0, b1);
-                    if (tx == null) continue;
-                    int delay = DelayMs;
-                    if (delay > 0) Thread.Sleep(delay);
-                    sp.Write(tx, 0, tx.Length);
-                    Interlocked.Increment(ref Sent);
+                    Interlocked.Exchange(ref LastRx[f[0]], DateTime.UtcNow.Ticks);
+                    Interlocked.Exchange(ref LastCommand, DateTime.UtcNow.Ticks);
+                    CmdRecord rec = CmdAudit.Check(f);
+                    // 一问一答：还没回，后面又来了字节
+                    if (sp.BytesToRead > 0) rec.Blame(Verdict.Wrong, "没等应答就又发了 " + sp.BytesToRead + " 个字节");
+                    byte[] tx;
+                    if (sb != null)
+                    {
+                        sb.CmdCount++;
+                        sb.ReloadControl();                             // 收到命令前重读，改了立刻生效
+                        tx = sb.Answer(f, rec);
+                    }
+                    else
+                    {
+                        tx = Answer(f[0], f.Length > 1 ? f[1] : 0, rec);
+                        if (tx != null && DelayMs > 0) Thread.Sleep(DelayMs);
+                    }
+                    rec.Tx = tx == null ? "（不回）" : CmdAudit.Hex(tx);
+                    Audit.Add(rec);
+                    // 先写状态再回：上位机收到应答就会动，测试脚本看到它动了再来读状态，不能读到旧的
+                    if (sb != null) sb.WriteStatus();
+                    if (tx != null) { sp.Write(tx, 0, tx.Length); Interlocked.Increment(ref Sent); }
                 }
             }
             catch (TimeoutException) { }
@@ -169,57 +178,66 @@ namespace zgkk_sp_simulator
             catch (System.IO.IOException) { }
         }
 
-        // 脚本控制模式的收发：1:1 复刻 board_sim.read_command + handle。
-        // 单字节命令立即应答；0x11 后面紧跟字节 -> 整条丢掉不回（11 00 不回）；0x12 要等齐第二字节。
-        void OnDataScript(SerialPort sp)
+        // 取一条命令；不成命令的（真板子不会应答）记成错，返回 null
+        byte[] ReadFrame(SerialPort sp, int gapMs)
         {
-            ScriptBoard sb = Script;
-            try
+            int b0 = sp.ReadByte();
+            if (b0 < 0) return null;
+            if (b0 == 0x00) { Audit.Garbage(new byte[] { 0 }, "单独的 00 不是命令"); return null; }
+            if (b0 == CmdRelayRead)
             {
-                while (sp.IsOpen && sp.BytesToRead > 0)
-                {
-                    int b0 = sp.ReadByte();
-                    if (b0 < 0) return;
-                    if (b0 == 0x00) continue;                       // 单独的 00 不是命令，丢掉
-                    byte[] frame;
-                    if (b0 == CmdRelayRead)
-                    {
-                        Thread.Sleep(20);                           // 等后面的填充字节（现场板子 11 00）
-                        if (sp.IsOpen && sp.BytesToRead > 0) { try { sp.DiscardInBuffer(); } catch { } continue; }
-                        frame = new byte[] { (byte)CmdRelayRead };
-                    }
-                    else if (b0 == CmdRelayWrite)
-                    {
-                        sp.ReadTimeout = 1000;                      // 两字节分两次到达也等得住
-                        int b1;
-                        try { b1 = sp.ReadByte(); } catch (TimeoutException) { continue; }
-                        if (b1 < 0) return;
-                        frame = new byte[] { CmdRelayWrite, (byte)b1 };
-                    }
-                    else frame = new byte[] { (byte)b0 };
-
-                    Interlocked.Increment(ref Received);
-                    Interlocked.Exchange(ref LastRx[frame[0] & 0xFF], DateTime.UtcNow.Ticks);
-                    int cmd = frame.Length == 2 ? (frame[0] << 8) | frame[1] : frame[0];
-                    sb.CmdCount++;
-                    sb.ReloadControl();                             // 收到命令前重读，改了立刻生效
-                    byte[] tx = sb.Handle(cmd);
-                    if (tx != null) { sp.Write(tx, 0, tx.Length); Interlocked.Increment(ref Sent); }
-                    sb.WriteStatus();
-                }
+                // 11 后面紧跟着别的字节，真板子整条不回（11 00 就是这样）
+                Thread.Sleep(20);
+                int n = sp.BytesToRead;
+                if (n == 0) return new[] { (byte)b0 };
+                var all = new byte[n + 1];
+                all[0] = (byte)b0;
+                n = sp.Read(all, 1, n);
+                Array.Resize(ref all, n + 1);
+                Audit.Garbage(all, "读继电器只发 1 个字节 11，后面多了 " + n + " 个，真板子不回");
+                return null;
             }
-            catch (TimeoutException) { }
-            catch (InvalidOperationException) { }
-            catch (System.IO.IOException) { }
+            if (b0 == CmdRelayWrite || PumpUnit.IsTwoByte(b0))
+            {
+                // 只来了头一个字节就不回，也不能把下一帧的头一个字节吞掉
+                sp.ReadTimeout = gapMs;
+                try
+                {
+                    int b1 = sp.ReadByte();
+                    return b1 < 0 ? null : new[] { (byte)b0, (byte)b1 };
+                }
+                catch (TimeoutException) { Audit.Garbage(new[] { (byte)b0 }, b0.ToString("X2") + " 是两字节命令，少了第二个字节"); return null; }
+            }
+            return new[] { (byte)b0 };
+        }
+
+        void OnError(object sender, SerialErrorReceivedEventArgs e)
+        {
+            if (e.EventType == SerialError.Frame || e.EventType == SerialError.RXParity)
+                Audit.Garbage(null, "字节收坏了，查上位机的波特率 / 校验位（要 9600、8、N、1）");
         }
 
         // null = 不回包
-        byte[] Answer(int op, int arg)
+        byte[] Answer(int op, int arg, CmdRecord rec)
         {
-            if (op == CmdRelayRead) return new[] { (byte)CmdRelayRead, (byte)RelayBits() };
-            if (op == CmdRelayWrite) { RelayWritten(arg); return new[] { (byte)CmdRelayWrite, (byte)arg }; }
+            if (op == CmdRelayRead) return Fault == RelayFault.Offline ? new byte[2] : new[] { (byte)CmdRelayRead, (byte)RelayBits() };
+            if (op == CmdRelayWrite)
+            {
+                if (Fault == RelayFault.Offline || Fault == RelayFault.WriteFail) return new byte[2];
+                arg &= BenchModel.RelayMask;
+                RelayWritten(arg, rec);
+                return new[] { (byte)CmdRelayWrite, (byte)arg };
+            }
+            if (PumpUnit.Owns(op)) return PumpCommand(op, arg, rec);
             Reply r;
-            if (!Table.TryGetValue(op, out r)) { Action<int> u = UnknownOp; if (u != null) u(op); return new byte[] { 0, 0 }; }   // 表里没有的命令码照旧回 00 00
+            if (!Table.TryGetValue(op, out r))
+            {
+                rec.Blame(CmdAudit.InProtocol(op) ? Verdict.Doubt : Verdict.Wrong,
+                    CmdAudit.InProtocol(op) ? "通道表里没配 " + op.ToString("X2") + "，回了 00 00" : "协议和通道表里都没有命令 " + op.ToString("X2") + "，回了 00 00");
+                return new byte[] { 0, 0 };
+            }
+            rec.Poll = !r.BubbleReset;
+            rec.Meaning = r.BubbleReset ? "气泡计数清零" : "读通道 " + op.ToString("X2") + "：" + r.Text;
             if (r.Silent) return null;
             if (r.BubbleReset) { BubbleZeroed(); return new byte[] { 0 }; }
             int raw = r.BubbleCount ? Math.Min(0xFFFF, Bubbles()) : r.Raw;

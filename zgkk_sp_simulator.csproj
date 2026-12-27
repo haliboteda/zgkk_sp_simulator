@@ -65,6 +65,9 @@
     </Compile>
     <Compile Include="BenchModel.cs" />
     <Compile Include="BoardLink.cs" />
+    <Compile Include="CmdAudit.cs" />
+    <Compile Include="FlowCheck.cs" />
+    <Compile Include="PumpUnit.cs" />
     <Compile Include="ScriptBoard.cs" />
     <Compile Include="MiniJson.cs" />
     <Compile Include="Channel.cs" />

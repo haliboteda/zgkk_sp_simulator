@@ -40,11 +40,14 @@ namespace zgkk_sp_simulator
         readonly BenchSettings settings;
         readonly BenchModel model = new BenchModel();
         readonly BoardLink link = new BoardLink();
+        readonly CmdAudit audit = new CmdAudit(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "logs"));
         readonly Random rnd = new Random();
         readonly List<PointF> history = new List<PointF>();   // (时间 秒, 压力)
+        readonly List<PointF> pumpHistory = new List<PointF>();   // (时间 秒, 气泵那条独立气路的压力 kPa)
         List<ChanRow> rows = new List<ChanRow>();
         readonly List<ParamDef> paramRows = new List<ParamDef>();   // 参数表每一行对应的定义，分组标题行是 null
         Label[] lamps = new Label[0];
+        Label pumpLamp;
         bool loading, dirty, paused;
         // 系统里的串口，键是口的名字。只在界面线程里读写
         readonly Dictionary<string, PortInfo> ports = new Dictionary<string, PortInfo>();
@@ -81,7 +84,11 @@ namespace zgkk_sp_simulator
             link.RelayBits = () => model.RelayBits;
             link.RelayWritten = model.WriteRelays;
             link.BubbleZeroed = model.ZeroBubbles;
-            link.UnknownOp = op => { if (IsHandleCreated) BeginInvoke(new Action(() => WarnUnknown(op))); };
+            link.PumpCommand = model.PumpCommand;
+            link.Audit = audit;
+            if (scriptBoard != null) scriptBoard.Audit = audit;
+            model.Missing += audit.Missing;
+            BuildLogPanel();
 
             loading = true;
             cbUnit.SelectedIndex = Math.Max(0, Math.Min(BenchConfig.UnitNames.Length - 1, settings.Unit));
@@ -330,7 +337,7 @@ namespace zgkk_sp_simulator
             model.P = setup.P;
             rows = setup.Rows;
             model.ResetAll();
-            history.Clear();
+            ClearHistory();
             cbUnit.Enabled = !model.IsBreath;
             BuildOps();
             BuildParamGrid();
@@ -346,7 +353,10 @@ namespace zgkk_sp_simulator
         void BuildOps()
         {
             opsPanel.Controls.Clear();
-            foreach (Act a in model.Acts) opsPanel.Controls.Add(OpButton(model.ActName(a), a));
+            // 夹紧台不归继电器管的机器（两路）没有液压，夹紧 / 松开不用按
+            foreach (Act a in model.Acts)
+                if (model.HasHydraulic || a != Act.Clamp && a != Act.Release) opsPanel.Controls.Add(OpButton(model.ActName(a), a));
+            opsPanel.Controls.Add(OpButton("气泵", "pump"));
             if (model.IsBreath) opsPanel.Controls.Add(OpButton("换方向", "dir"));
             opsPanel.Height = (opsPanel.Controls.Count + 1) / 2 * 46;   // 两个一排，有几排占几排的高度
         }
@@ -358,7 +368,7 @@ namespace zgkk_sp_simulator
                 Text = text, Tag = tag, Size = new Size(141, 40), Margin = new Padding(0, 0, 6, 6), FlatStyle = FlatStyle.Flat,
                 Font = new Font(Font.FontFamily, 12F, FontStyle.Bold), Name = "op_" + tag,
             };
-            b.Click += (s, e) => { if (tag is Act) model.Press((Act)tag); else model.ToggleDirection(); };
+            b.Click += (s, e) => { if (tag is Act) model.Press((Act)tag); else if ((string)tag == "pump") model.PressPump(); else model.ToggleDirection(); };
             return b;
         }
 
@@ -375,6 +385,7 @@ namespace zgkk_sp_simulator
                     on = a == Act.Supply ? model.Supply : a == Act.Vent ? model.Vent : a == Act.Clamp && model.Clamp;
                     hot = a == Act.Vent;
                 }
+                else if ((string)b.Tag == "pump") on = model.PumpWanted;
                 else b.Text = "换方向：" + (model.Negative ? "负压" : "正压");
                 b.BackColor = on ? (hot ? Color.OrangeRed : Color.SeaGreen) : SystemColors.Control;
                 b.ForeColor = on ? Color.White : SystemColors.ControlText;
@@ -409,11 +420,13 @@ namespace zgkk_sp_simulator
             btnPause.Text = paused ? "继续" : "暂停";
         }
 
+        void ClearHistory() { history.Clear(); pumpHistory.Clear(); }
+
         // 清空数据：曲线、起跳次数、气泡数。压力和按钮状态不动
         private void btnClear_Click(object sender, EventArgs e)
         {
             model.ClearCounters();
-            history.Clear();
+            ClearHistory();
             ShowStatus("已清空：曲线、起跳次数、气泡数", false);
         }
 
@@ -421,7 +434,7 @@ namespace zgkk_sp_simulator
         private void btnReset_Click(object sender, EventArgs e)
         {
             model.ResetAll();
-            history.Clear();
+            ClearHistory();
             ShowStatus("全部复位", false);
         }
 
@@ -455,14 +468,13 @@ namespace zgkk_sp_simulator
                     hr.DefaultCellStyle.SelectionForeColor = Color.Black;
                     hr.DefaultCellStyle.Font = new Font(Font, FontStyle.Bold);
                 }
-                int i = paramGrid.Rows.Add(d.IsDy ? model.ActName(ActOf(d)) : d.Name, "－", "", "＋", "", d.Unit == "P" ? model.PressureUnit : d.Unit);
-                if (!d.IsDy) paramGrid.Rows[i].Cells[MultCol] = MultCell(d);
+                int i = paramGrid.Rows.Add(d.IsDy ? model.ActName(ActOf(d)) : d.Name, "－", "", "＋", "", d.Unit.StartsWith("P") ? model.PressureUnit + d.Unit.Substring(1) : d.Unit);
+                if (!d.IsPick) paramGrid.Rows[i].Cells[MultCol] = MultCell(d);
                 paramRows.Add(d);
-                if (d.IsDy)
+                if (d.IsPick)
                 {
                     var cell = new DataGridViewComboBoxCell { FlatStyle = FlatStyle.Flat };
-                    cell.Items.Add("不用");
-                    for (int n = 1; n <= 8; n++) cell.Items.Add("DY" + n);
+                    cell.Items.AddRange(d.IsDy ? new[] { "不用" }.Concat(BenchModel.DyNumbers.Select(n => "DY" + n)).ToArray() : d.Choices);
                     paramGrid.Rows[i].Cells[ValCol] = cell;
                     NoStepButtons(paramGrid.Rows[i]);   // 下拉本来就能用鼠标选
                 }
@@ -478,7 +490,8 @@ namespace zgkk_sp_simulator
         {
             ParamDef d = paramRows[row];
             double v = model.P[d.Key];
-            paramGrid.Rows[row].Cells[ValCol].Value = d.IsDy ? (v >= 1 && v <= 8 ? "DY" + (int)v : "不用") : v.ToString("0.######", CultureInfo.InvariantCulture);
+            paramGrid.Rows[row].Cells[ValCol].Value = d.IsDy ? (BenchModel.BitOfDy((int)v) >= 0 ? "DY" + (int)v : "不用")
+                : d.Choices != null ? d.Choices[Math.Max(0, Math.Min(d.Choices.Length - 1, (int)v))] : v.ToString("0.######", CultureInfo.InvariantCulture);
         }
 
         private void paramGrid_CellValueChanged(object sender, DataGridViewCellEventArgs e)
@@ -503,7 +516,9 @@ namespace zgkk_sp_simulator
                 }
                 model.P[d.Key] = v;
                 BuildLamps();
+                BuildOps();
             }
+            else if (d.Choices != null) model.P[d.Key] = Math.Max(0, Array.IndexOf(d.Choices, text));
             else if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out v) && !double.IsNaN(v) && !double.IsInfinity(v))
                 model.P[d.Key] = v;
             else
@@ -547,7 +562,7 @@ namespace zgkk_sp_simulator
         void MultChanged(int row)
         {
             ParamDef d = paramRows[row];
-            if (d == null || d.IsDy) return;
+            if (d == null || d.IsPick) return;
             string text = Convert.ToString(paramGrid.Rows[row].Cells[MultCol].Value);
             int idx = Array.FindIndex(MultChoices, x => MultLabel(x) == text);
             if (idx < 0) return;
@@ -607,7 +622,7 @@ namespace zgkk_sp_simulator
         {
             if (row < 0 || row >= paramRows.Count) return false;
             ParamDef d = paramRows[row];
-            if (d == null || d.IsDy) return false;
+            if (d == null || d.IsPick) return false;
             double v = Math.Round(model.P[d.Key] + dir * MultOf(d), 6);   // 去掉 0.1+0.2 那种尾巴
             bool floor = !d.AllowNegative && v <= 0;
             if (floor) v = 0;
@@ -629,23 +644,30 @@ namespace zgkk_sp_simulator
 
         // ---------- 继电器灯 ----------
 
-        // 8 路一排。分了动作的写着管什么、校验台导通了就亮绿；没分动作的是灰的，不反馈
+        // 7 路一排（板子没有 DY7），最后一格是气泵。分了动作的写着管什么、校验台导通了就亮绿；没分动作的是灰的，不反馈
         void BuildLamps()
         {
             lampPanel.Controls.Clear();
-            lamps = new Label[8];
-            for (int n = 1; n <= 8; n++)
+            lamps = new Label[BenchModel.DyNumbers.Length];
+            for (int i = 0; i < lamps.Length; i++)
             {
+                int n = BenchModel.DyNumbers[i];
                 Act? act = null;
                 foreach (Act a in model.Acts) if (model.DyOf(a) == n) act = a;
-                lamps[n - 1] = new Label
+                lamps[i] = new Label
                 {
                     Text = "DY" + n + (act.HasValue ? " " + model.ActName(act.Value) : ""), Tag = act.HasValue, Name = "lamp" + n,
                     Size = new Size(act.HasValue ? 92 : 46, 24), Margin = new Padding(0, 0, 4, 0), TextAlign = ContentAlignment.MiddleCenter,
                     BackColor = Color.Gainsboro, ForeColor = act.HasValue ? Color.Black : Color.DarkGray,
                 };
-                lampPanel.Controls.Add(lamps[n - 1]);
+                lampPanel.Controls.Add(lamps[i]);
             }
+            pumpLamp = new Label
+            {
+                Name = "lampPump", AutoSize = false, Size = new Size(400, 24), Margin = new Padding(8, 0, 0, 0), TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(6, 0, 0, 0), BackColor = Color.Gainsboro,
+            };
+            lampPanel.Controls.Add(pumpLamp);
         }
 
         void ShowLamps()
@@ -657,6 +679,12 @@ namespace zgkk_sp_simulator
                 Color c = on ? Color.LimeGreen : Color.Gainsboro;
                 if (lamps[n].BackColor != c) lamps[n].BackColor = c;
             }
+            // K6 吸合、PWM_EN 还没拉高的 200 ms 里是黄的
+            bool en = model.PumpEnabled;
+            Color pc = en ? Color.LimeGreen : model.PumpPower ? Color.Khaki : Color.Gainsboro;
+            if (pumpLamp.BackColor != pc) pumpLamp.BackColor = pc;
+            pumpLamp.Text = "气泵 " + (en ? "运行" : "停") + "  占空比 " + model.Pump.Duty + "%  " + model.PumpRpm + " r/min  "
+                + model.PumpLpm.ToString("0.00") + " L/min  " + model.PumpKpa.ToString("0.00") + " kPa" + (model.PumpOnTest ? "（校验气路）" : "");
         }
 
         // ---------- 通道表 ----------
@@ -734,7 +762,7 @@ namespace zgkk_sp_simulator
                 case 0:
                     r.Op = text.ToUpperInvariant();
                     if (r.OpCode < 0 || r.OpCode > 0xFF) ShowStatus("命令码要填两位十六进制，比如 02、0A", true);
-                    else if (r.OpCode == 0x11 || r.OpCode == 0x12) ShowStatus("11 和 12 是读写继电器的命令，不能当通道用", true);
+                    else if (IsBoardCommand(r.OpCode)) ShowStatus("11、12 是继电器命令，31、32、33 是气泵命令，不能当通道用", true);
                     break;
                 case 1: r.Kind = (ChanKind)Math.Max(0, Array.IndexOf(ChanRow.KindNames, text)); r.Manual = null; StyleChanRow(e.RowIndex); break;
                 case 2:
@@ -752,6 +780,8 @@ namespace zgkk_sp_simulator
             }
             dirty = true;
         }
+
+        static bool IsBoardCommand(int op) { return op == 0x11 || op == 0x12 || PumpUnit.Owns(op); }
 
         private void btnAddRow_Click(object sender, EventArgs e)
         {
@@ -781,13 +811,15 @@ namespace zgkk_sp_simulator
                 bool manual = r.IsManual;   // Raw() 里阀门动了会把它清掉，所以放在后面取
                 int op = r.OpCode;
                 // 同一个命令码写了两行，前面那一行算数
-                if (op >= 0 && op != 0x11 && op != 0x12 && !table.ContainsKey(op))
+                if (op >= 0 && !IsBoardCommand(op) && !table.ContainsKey(op))
                     table[op] = new Reply { Raw = Math.Max(0, raw), Silent = raw < 0, BubbleCount = r.Kind == ChanKind.BubbleCount, BubbleReset = r.Kind == ChanKind.BubbleReset };
 
                 string value = manual ? "手改的值（阀门一动就恢复）"
                     : r.Kind == ChanKind.Fixed || r.Kind == ChanKind.BubbleReset || r.Kind == ChanKind.None ? "—"
                     : r.Kind == ChanKind.Pressure ? ShowP(r.Value(model))
-                    : r.Value(model).ToString(r.Kind == ChanKind.BubbleCount ? "0" : r.Kind == ChanKind.Lift ? "0.00" : "0.0") + " " + r.Unit(model);
+                    : r.Value(model).ToString(r.Kind == ChanKind.BubbleCount ? "0" : r.Kind == ChanKind.Lift || r.Kind == ChanKind.PumpPressure || r.Kind == ChanKind.PumpFlow ? "0.00" : "0.0") + " " + r.Unit(model);
+                Reply mine;
+                if (table.TryGetValue(op, out mine) && mine.Text.Length == 0) mine.Text = ChanRow.KindNames[(int)r.Kind] + (value == "—" ? "" : " " + value);
                 bool over = !manual && r.OverRange(model);
                 if (over) value += "  超量程";
                 string bytes = raw < 0 ? "" : r.Kind == ChanKind.BubbleReset ? "00" : (raw >> 8).ToString("X2") + " " + (raw & 0xFF).ToString("X2");
@@ -809,19 +841,81 @@ namespace zgkk_sp_simulator
                 }
             }
             link.Table = table;
+            link.Fault = model.RelayTrouble;
             link.DelayMs = Math.Max(0, (int)model.P["delay"]);
         }
 
         const long RxFlashTicks = 600 * TimeSpan.TicksPerMillisecond;   // 收到一次亮多久
-        readonly Dictionary<int, DateTime> unknownWarned = new Dictionary<int, DateTime>();
 
-        // 收到通道表里没有的命令码：红字提醒，同一个命令码 3 秒内只提醒一次（校验台是轮询的，不然一直刷）
-        void WarnUnknown(int op)
+        // ---------- 上位机命令核对 ----------
+
+        readonly DataGridView logGrid = new DataGridView();
+        readonly Label logTitle = new Label();
+        readonly CheckBox logProblems = new CheckBox();
+        const int LogKeep = 500;
+
+        void BuildLogPanel()
         {
-            DateTime last;
-            if (unknownWarned.TryGetValue(op, out last) && (DateTime.Now - last).TotalSeconds < 3) return;
-            unknownWarned[op] = DateTime.Now;
-            ShowStatus("收到通道表里没有的命令 " + op.ToString("X2") + "，回了 00 00", true);
+            var panel = new Panel { Name = "logPanel", Dock = DockStyle.Bottom, Padding = new Padding(0, 4, 0, 0) };
+            var bar = new Panel { Dock = DockStyle.Top, Height = 28 };
+            logTitle.Dock = DockStyle.Fill; logTitle.TextAlign = ContentAlignment.MiddleLeft; logTitle.Font = new Font(Font, FontStyle.Bold); logTitle.Name = "logTitle";
+            logProblems.Text = "只看有问题的"; logProblems.Dock = DockStyle.Right; logProblems.Width = 104; logProblems.Name = "logProblems";
+            logProblems.CheckedChanged += (s, e) => { foreach (DataGridViewRow r in logGrid.Rows) r.Visible = LogShown((CmdRecord)r.Tag); };
+            var polls = new CheckBox { Text = "显示轮询", Dock = DockStyle.Right, Width = 80, Name = "logPolls" };
+            polls.CheckedChanged += (s, e) => audit.KeepPolls = polls.Checked;
+            var clear = new Button { Text = "清空", Dock = DockStyle.Right, Width = 54, Name = "logClear" };
+            clear.Click += (s, e) => { audit.Clear(); logGrid.Rows.Clear(); };
+            var open = new Button { Text = "日志文件夹", Dock = DockStyle.Right, Width = 84, Name = "logOpen" };
+            open.Click += (s, e) => { System.IO.Directory.CreateDirectory(audit.LogDir); Process.Start(audit.LogDir); };
+            bar.Controls.AddRange(new Control[] { logTitle, logProblems, polls, clear, open });
+
+            logGrid.Name = "logGrid"; logGrid.Dock = DockStyle.Fill; logGrid.ReadOnly = true;
+            logGrid.AllowUserToAddRows = logGrid.AllowUserToDeleteRows = logGrid.AllowUserToResizeRows = false;
+            logGrid.RowHeadersVisible = false; logGrid.MultiSelect = true; logGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            logGrid.BackgroundColor = Color.White; logGrid.BorderStyle = BorderStyle.FixedSingle; logGrid.RowTemplate.Height = 22;
+            logGrid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing; logGrid.ColumnHeadersHeight = 24;
+            Action<string, int> col = (text, width) =>
+            {
+                var c = new DataGridViewTextBoxColumn { HeaderText = text, Width = width, SortMode = DataGridViewColumnSortMode.NotSortable };
+                if (width == 0) c.AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+                logGrid.Columns.Add(c);
+            };
+            col("时间", 92); col("发来", 70); col("回", 92); col("意思", 230); col("核对", 46); col("哪里不对", 0);
+            logGrid.CellToolTipTextNeeded += (s, e) => { if (e.RowIndex >= 0) e.ToolTipText = ((CmdRecord)logGrid.Rows[e.RowIndex].Tag).Problem; };
+
+            panel.Controls.Add(logGrid);
+            panel.Controls.Add(bar);
+            curve.Height = 200;
+            mainPanel.Controls.Add(panel);
+            mainPanel.Controls.SetChildIndex(panel, 1);   // 停在通道表下面、最底下那一行上面
+            // 通道表和核对表平分剩下的高度
+            Action fit = () => panel.Height = Math.Max(90, (mainPanel.ClientSize.Height - readPanel.Height - curve.Height - lampPanel.Height - bottomPanel.Height - 12) / 2);
+            mainPanel.Resize += (s, e) => fit();
+            fit();
+        }
+
+        bool LogShown(CmdRecord r) { return !logProblems.Checked || r.Verdict != Verdict.Ok; }
+
+        void ShowLog()
+        {
+            string title = "上位机命令核对   共 " + audit.Total + " 条，错 " + audit.Wrong + "，注意 " + audit.Doubt;
+            if (logTitle.Text != title) logTitle.Text = title;
+            Color tc = audit.Wrong > 0 ? Color.Red : audit.Doubt > 0 ? Color.DarkOrange : Color.Green;
+            if (logTitle.ForeColor != tc) logTitle.ForeColor = tc;
+            List<CmdRecord> fresh = audit.Take();
+            if (fresh.Count == 0) return;
+            // 往上翻着看的时候不拽回最底下
+            bool follow = logGrid.Rows.Count == 0 || logGrid.Rows[logGrid.Rows.Count - 1].Displayed || logGrid.Rows.GetLastRow(DataGridViewElementStates.Displayed) < 0;
+            foreach (CmdRecord r in fresh)
+            {
+                DataGridViewRow g = logGrid.Rows[logGrid.Rows.Add(r.Time.ToString("HH:mm:ss.fff"), r.Rx, r.Tx, r.Meaning, r.VerdictText, r.Problem)];
+                g.Tag = r;
+                g.Visible = LogShown(r);
+                if (r.Verdict != Verdict.Ok) g.DefaultCellStyle.ForeColor = r.Verdict == Verdict.Wrong ? Color.Red : Color.DarkOrange;
+            }
+            while (logGrid.Rows.Count > LogKeep) logGrid.Rows.RemoveAt(0);
+            int last = logGrid.Rows.GetLastRow(DataGridViewElementStates.Visible);
+            if (follow && last >= 0) logGrid.FirstDisplayedScrollingRowIndex = last;
         }
 
         static void SetCell(DataGridViewCell c, string text, Color color)
@@ -845,10 +939,14 @@ namespace zgkk_sp_simulator
                     double dt = Math.Min(StepSec, todo);
                     model.Step(dt);
                     history.Add(new PointF((float)model.Time, (float)model.Pressure));
+                    pumpHistory.Add(new PointF((float)model.Time, model.PumpOnTest ? 0 : (float)model.PumpKpa));
                     todo -= dt;
                 }
-                while (history.Count > 0 && history[0].X < model.Time - CurveSpanSec) history.RemoveAt(0);
+                while (history.Count > 0 && history[0].X < model.Time - CurveSpanSec) { history.RemoveAt(0); pumpHistory.RemoveAt(0); }
             }
+            long lastCmd = System.Threading.Interlocked.Read(ref link.LastCommand);
+            model.SilentFor = lastCmd == 0 ? 0 : (DateTime.UtcNow.Ticks - lastCmd) / (double)TimeSpan.TicksPerSecond;
+            ShowLog();
             loading = true;        // 下面改表里的格子不是人改的，别当成设置变了
             ShowChannels();
             loading = false;
@@ -873,15 +971,16 @@ namespace zgkk_sp_simulator
                 return;
             }
             scriptBoard.Tick();
+            ShowLog();
             scriptBoard.WriteStatus();          // 节流到 0.2s，继电器一变强写
 
-            lblPressure.Text = "脚本控制  压力 ADC " + scriptBoard.Adc;
+            lblPressure.Text = scriptBoard.RealAir ? "真实气路 " + scriptBoard.Real.Fmt(scriptBoard.Real.Pressure) : "脚本控制  压力 ADC " + scriptBoard.Adc;
             lblState.Text = "mode " + (scriptBoard.Mode ?? "");
             lblState.BackColor = Color.Gainsboro; lblState.ForeColor = Color.Black;
             var bits = "";
-            for (int b = 4; b >= 0; b--) bits += ((scriptBoard.RelayBits >> b) & 1) == 1 ? '1' : '0';
-            lblSecond.Text = "继电器 " + bits + "(DY5..DY1)      液压 ADC " + scriptBoard.HydAdc
-                + "      气泡 " + scriptBoard.BubbleCount + "      命令数 " + scriptBoard.CmdCount;
+            for (int b = 6; b >= 0; b--) bits += ((scriptBoard.RelayBits >> b) & 1) == 1 ? '1' : '0';
+            lblSecond.Text = "继电器 " + bits + "(DY8 DY6..DY1)      液压 ADC " + scriptBoard.HydAdc
+                + "      气泡 " + scriptBoard.BubbleCount + "      气泵 占空比 " + scriptBoard.Pump.Duty + "% " + scriptBoard.PumpLpm.ToString("0.00") + " L/min " + scriptBoard.PumpKpa.ToString("0.0") + " kPa      命令数 " + scriptBoard.CmdCount;
             lblTraffic.Text = link.IsOpen ? "收 " + link.Received + "  发 " + link.Sent : "串口没连";
         }
 
@@ -951,14 +1050,20 @@ namespace zgkk_sp_simulator
             }
 
             // 曲线
-            if (history.Count >= 2)
+            Action<List<PointF>, Color, Func<double, float>> line = (data, color, yOf) =>
             {
-                double t0 = history[history.Count - 1].X - CurveSpanSec;
-                var pts = new List<PointF>(history.Count);
-                foreach (PointF p in history)
-                    if (p.X >= t0) pts.Add(new PointF((float)(left + (p.X - t0) / CurveSpanSec * (w - left)), Math.Max(head, Math.Min(h, y(p.Y)))));
-                if (pts.Count >= 2) using (var pen = new Pen(blue, 2F)) g.DrawLines(pen, pts.ToArray());
-            }
+                if (data.Count < 2) return;
+                double t0 = data[data.Count - 1].X - CurveSpanSec;
+                var pts = new List<PointF>(data.Count);
+                foreach (PointF p in data)
+                    if (p.X >= t0) pts.Add(new PointF((float)(left + (p.X - t0) / CurveSpanSec * (w - left)), Math.Max(head, Math.Min(h, yOf(p.Y)))));
+                if (pts.Count >= 2) using (var pen = new Pen(color, 2F)) g.DrawLines(pen, pts.ToArray());
+            };
+            // 气泵自己一路的压力有自己的刻度：整个高度 = 60 kPa（泵最高 57.5）。没用过气泵就不画
+            Color purple = Color.FromArgb(132, 94, 194);
+            bool showPump = pumpHistory.Any(p => p.Y > 0.01F);
+            if (showPump) line(pumpHistory, purple, v => (float)(h - pad - v / 60 * (h - pad - head - pad)));
+            line(history, blue, y);
 
             // 图例：最上面一排，从左到右是曲线和每条参考线各一项 —— 一小段线样 + 名字 + 数值
             g.FillRectangle(Brushes.White, 0, 0, w, head);
@@ -966,6 +1071,7 @@ namespace zgkk_sp_simulator
             x = Legend(g, x, head, blue, false, "校验压力（最近 " + CurveSpanSec.ToString("0") + " 秒）");
             foreach (Tuple<double, string, Color> m in marks)
                 x = Legend(g, x, head, m.Item3, true, m.Item2 + " " + ShowP(model.Negative ? -m.Item1 : m.Item1));
+            if (showPump) x = Legend(g, x, head, purple, false, "气泵压力 " + model.PumpKpa.ToString("0.0") + " kPa（满格 60）");
             g.DrawLine(Pens.Gainsboro, 0, head, w, head);
         }
 

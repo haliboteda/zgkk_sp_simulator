@@ -52,8 +52,308 @@ static class SelfTest
         return sb;
     }
 
+    static void TestLeak()
+    {
+        Console.WriteLine("=== 漏压 leak / hyd_leak ===");
+        var sb = NewBoard("leak", new Dictionary<string, object> { { "mode", "pump" }, { "step", 1000.0 }, { "leak", 100.0 }, { "hyd_step", 2000.0 }, { "hyd_leak", 50.0 } });
+        sb.Handle(0x1205);   // 给压 + 夹紧
+        sb.ApplyTicks(2, 0.1);
+        Check("给压时一样漏 2x(1000-100)", sb.Adc == 1800);
+        Check("夹紧时一样漏 2x(2000-50)", sb.HydAdc == 3900);
+        sb.Handle(0x1200);
+        sb.ApplyTicks(3, 0.1);
+        Check("保压时漏 3x100", sb.Adc == 1500);
+        Check("液压保持时漏 3x50", sb.HydAdc == 3750);
+    }
+
+    static void TestPump()
+    {
+        Console.WriteLine("=== 气泵 31 / 32 / 33 ===");
+        var u = new PumpUnit();
+        Check("上电默认流量 100", u.FlowSet == 100);
+        Check("启动回 31 00（还在 200ms 窗口里）", Eq(u.Handle(0x31, 1, 10), 0x31, 0));
+        Check("窗口里 K6 吸合、PWM_EN 没拉高", u.Power(10.1) && !u.Enabled(10.1));
+        Check("设流量 50 回 32 32", Eq(u.Handle(0x32, 50, 10.1), 0x32, 0x32));
+        Check("200ms 后 33 -> 33 05 0B B8（3000 转）", Eq(u.Handle(0x33, 0, 10.3), 0x33, 5, 0x0B, 0xB8));
+        Check("运行中再启动回 31 01", Eq(u.Handle(0x31, 1, 10.4), 0x31, 1));
+        Check("流量 200 按 100 回", Eq(u.Handle(0x32, 200, 10.5), 0x32, 100));
+        Check("越界置位、占空比上限 99%", Eq(u.Handle(0x33, 0, 10.5), 0x33, 7, 0, 60));
+        u.Handle(0x32, 0, 10.6);
+        Check("全速 6000 转、越界清掉", Eq(u.Handle(0x33, 0, 10.6), 0x33, 5, 0x17, 0x70));
+        u.NoFg = true;
+        Check("黄线断开：运行、没脉冲、转速 0", Eq(u.Handle(0x33, 0, 10.6), 0x33, 1, 0, 0) && u.Speed(10.6) == 1);
+        Check("停止回 31 00", Eq(u.Handle(0x31, 0, 11), 0x31, 0));
+        Check("停止后 PWM_EN 立刻低、K6 200ms 后断", !u.Enabled(11.1) && u.Power(11.1) && !u.Power(11.3));
+        Check("曲线 20kPa 2.4、57.5kPa 0、抽气 35kPa 0.2", PumpUnit.CurveLpm(20) == 2.4 && PumpUnit.CurveLpm(57.5) == 0 && PumpUnit.CurveLpm(35, true) == 0.2);
+
+        var sb = NewBoard("air");
+        var r = sb.FeedStream(new byte[] { 0x32, 0x00, 0x31, 0x01, 0x33 });
+        Check("脚本模式成帧：32 00 / 31 01 / 33 三条", r.Count == 3 && Eq(r[0], 0x32, 0) && Eq(r[1], 0x31, 0) && r[2].Length == 4);
+        for (int i = 0; i < 3000; i++) sb.StepPump(1, 0.05);
+        Check("全速打气停在打进=漏出（45 kPa 附近）：" + sb.PumpKpa.ToString("0.0"), sb.PumpKpa > 43 && sb.PumpKpa < 48);
+        byte[] p = sb.Handle(1);
+        Check("01 回气路压力", Math.Abs((p[0] << 8 | p[1]) / 32767.0 * 100 - sb.PumpKpa) < 0.1);
+        Check("03 回出口流量", sb.Handle(3)[0] > 0);
+        sb.WriteStatus(true);
+        var st = MiniJson.Parse(File.ReadAllText(sb.StatusPath)) as Dictionary<string, object>;
+        Check("状态文件带气泵", st.ContainsKey("pump_kpa") && st.ContainsKey("pump_rpm") && (double)st["pump_flow"] == 0);
+    }
+
+    // ---------- 台子页的模型 ----------
+
+    static string lastWarn;
+
+    static BenchModel Bench(BenchKind kind)
+    {
+        var m = new BenchModel { Kind = kind, Mode = DriveMode.Relay, P = BenchConfig.DefaultParams(kind) };
+        m.Event += (msg, warn) => { if (warn) lastWarn = msg; };
+        m.ResetAll();
+        lastWarn = null;
+        return m;
+    }
+
+    static bool Run(BenchModel m, double sec, Func<bool> until = null)
+    {
+        for (double t = 0; t < sec; t += 0.05) { m.Step(0.05); if (until != null && until()) return true; }
+        return until == null;
+    }
+
+    static void TestDy()
+    {
+        Console.WriteLine("=== DY 位号 ===");
+        Check("DY6=bit5、DY8=bit6、没有 DY7", BenchModel.BitOfDy(6) == 5 && BenchModel.BitOfDy(8) == 6 && BenchModel.BitOfDy(7) < 0);
+        var m = Bench(BenchKind.SafetyOnline);
+        m.P["dy_supply"] = 8;
+        m.WriteRelays(0x40); Run(m, 0.1);
+        Check("给压分给 DY8：写 40 就给压", m.Supply && lastWarn == null);
+    }
+
+    static void TestOfflineFlow()
+    {
+        Console.WriteLine("=== 离线台四路全流程 ===");
+        var m = Bench(BenchKind.SafetyOffline);
+        m.WriteRelays(0x04);
+        Check("夹紧升到 10 MPa", Run(m, 10, () => m.Hydraulic >= 10));
+        m.WriteRelays(0x00); double hyd = m.Hydraulic; Run(m, 2);
+        Check("断开液压输出后保持", m.Hydraulic == hyd);
+        for (int i = 1; i <= 3; i++)
+        {
+            m.WriteRelays(0x01);
+            Check("第 " + i + " 次给压到起跳", Run(m, 60, () => m.Open));
+            m.WriteRelays(0x02);
+            Check("第 " + i + " 次泄压到 0.01 MPa 以下", Run(m, 60, () => m.Pressure < 0.01) && !m.Open);
+        }
+        m.WriteRelays(0x01);
+        Run(m, 60, () => m.Pressure >= m.SealPressure);
+        m.WriteRelays(0x00);
+        m.P["pipeLeak"] = 0.06;
+        Run(m, 5); double p0 = m.Pressure; Run(m, 60);
+        Check("管路漏压 0.06 MPa/分：1 分钟掉 " + (p0 - m.Pressure).ToString("0.000"), Math.Abs(p0 - m.Pressure - 0.06) < 0.01);
+        m.P["hydLeak"] = 3; hyd = m.Hydraulic; Run(m, 60);
+        Check("液压漏压 3 MPa/分", Math.Abs(hyd - m.Hydraulic - 3) < 0.05);
+        Check("正常流程没有一条报警", lastWarn == null);
+        m.WriteRelays(0x08);
+        Check("带压开回油要报警", lastWarn != null && lastWarn.Contains("带压松开"));
+    }
+
+    static void TestTwoWay()
+    {
+        Console.WriteLine("=== 离线台两路（人手夹紧） ===");
+        var m = Bench(BenchKind.SafetyOffline);
+        m.P["dy_clamp"] = m.P["dy_release"] = 0;
+        m.WriteRelays(0x01); Run(m, 1);
+        Check("能给压，不误报没夹紧", m.Pressure > 0 && lastWarn == null);
+        var self = Bench(BenchKind.SafetyOffline);
+        self.P["dy_clamp"] = self.P["dy_release"] = 0; self.Mode = DriveMode.Self;
+        Check("「自己走」不等液压，三次起跳做完", Run(self, 200, () => self.Pops >= 3));
+    }
+
+    static void TestRelayFaults()
+    {
+        Console.WriteLine("=== 继电器故障 ===");
+        var m = Bench(BenchKind.SafetyOnline);
+        m.P["relayFault"] = (int)RelayFault.SupplyDead;
+        m.WriteRelays(0x01); Run(m, 3);
+        Check("给压阀不动作：压力不涨", m.Pressure == 0);
+        m.P["relayFault"] = (int)RelayFault.SupplyStuck;
+        Run(m, 1); m.WriteRelays(0x00); double p = m.Pressure; Run(m, 1);
+        Check("给压阀关不上：断电还在涨", m.Pressure > p);
+        m.P["relayFault"] = (int)RelayFault.VentDead;
+        m.WriteRelays(0x02); Run(m, 0.1); p = m.Pressure; Run(m, 3);
+        Check("泄压阀不动作：压力不掉", p > 0.05 && Math.Abs(m.Pressure - p) < p * 0.05);
+    }
+
+    static void TestBreathPump()
+    {
+        Console.WriteLine("=== 呼吸阀用气泵供气 ===");
+        foreach (bool neg in new[] { false, true })
+        {
+            var m = Bench(BenchKind.Breath);
+            if (neg) m.ToggleDirection();
+            m.PumpCommand(0x32, 0); m.PumpCommand(0x31, 1);
+            System.Threading.Thread.Sleep(250);
+            Check((neg ? "负压" : "正压") + "：气泵打到开启（" + m.PumpRpm + " 转）", Run(m, 120, () => m.Open) && (neg ? m.Pressure < 0 : m.Pressure > 0));
+            m.PumpCommand(0x31, 0); Run(m, 5);
+            Check("停泵后回座、不再出气", !m.Open && m.PumpLpm == 0);
+        }
+        var s = Bench(BenchKind.SafetyOnline);
+        s.PumpCommand(0x32, 0); s.PumpCommand(0x31, 1); System.Threading.Thread.Sleep(250); Run(s, 60);
+        Check("安全阀台子：气泵自己一路，不影响校验压力（" + s.PumpKpa.ToString("0.0") + " kPa）", s.PumpKpa > 40 && s.Pressure == 0);
+        var old = new BenchSettings();
+        old.Benches[BenchKind.SafetyOnline] = new BenchSetup { Rows = new List<ChanRow> { new ChanRow { Op = "03", Kind = ChanKind.Temp } } };
+        old.Benches[BenchKind.SafetyOnline].P["dy_vent"] = 7;
+        BenchSetup up = old.Of(BenchKind.SafetyOnline);
+        Check("旧设置文件：补上 01，已占用的 03 不动，DY7 改成不用", up.Rows.Count == 2 && up.Rows[1].Op == "01" && up.Rows[0].Kind == ChanKind.Temp && up.P["dy_vent"] == 0);
+    }
+
+    static Verdict Judge(params byte[] f) { return CmdAudit.Check(f).Verdict; }
+
+    static Verdict Write(BenchModel m, int bits) { var r = CmdAudit.Check(new byte[] { 0x12, (byte)bits }); m.WriteRelays(bits, r); Run(m, 0.1); lastRec = r; return r.Verdict; }
+    static CmdRecord lastRec;
+
+    static void TestAudit()
+    {
+        Console.WriteLine("=== 上位机命令核对 ===");
+        Check("正确的命令都判对", Judge(0x02) == Verdict.Ok && Judge(0x11) == Verdict.Ok && Judge(0x12, 0x7F) == Verdict.Ok && Judge(0x31, 1) == Verdict.Ok && Judge(0x32, 100) == Verdict.Ok && Judge(0x33) == Verdict.Ok);
+        Check("12 80 判错（没有 bit7）", Judge(0x12, 0x80) == Verdict.Wrong);
+        Check("31 02 判错", Judge(0x31, 2) == Verdict.Wrong);
+        Check("32 65 判错（超过 100）", Judge(0x32, 101) == Verdict.Wrong);
+
+        var m = Bench(BenchKind.SafetyOffline);
+        Check("没夹紧就给压判错", Write(m, 0x01) == Verdict.Wrong);
+        m.ResetAll();
+        Check("先夹紧判对", Write(m, 0x04) == Verdict.Ok && lastRec.Meaning.Contains("夹紧"));
+        Run(m, 4);
+        Check("夹紧后给压判对", Write(m, 0x01) == Verdict.Ok);
+        Run(m, 3);
+        Check("给压泄压同时导通判错", Write(m, 0x03) == Verdict.Wrong);
+        Check("带压开回油判错", Write(m, 0x08) == Verdict.Wrong);
+        Check("夹紧和回油同时导通判错", Write(m, 0x0C) == Verdict.Wrong);
+        Check("导通没分配的 DY6 判错", Write(m, 0x20) == Verdict.Wrong && lastRec.Problem.Contains("DY6"));
+        m.P["relayFault"] = (int)RelayFault.VentDead;
+        Check("模拟的阀故障不算校验台的错", Write(m, 0x02) == Verdict.Ok);
+
+        var c = Bench(BenchKind.SafetyOffline); string miss = null; c.Missing += (v, s) => miss = s;
+        Write(c, 0x04); Run(c, 0.2); Write(c, 0x00);
+        Check("小油缸只夹到 0.8 MPa 也算夹紧", c.Hydraulic < 1.3 && Write(c, 0x01) == Verdict.Ok);
+        c.P["hydLeak"] = 60; Run(c, 5);
+        Check("给压途中夹紧力掉光、还不断给压：记错", miss != null && miss.Contains("液压只剩"));
+
+        var a = new CmdAudit(null);
+        var o = Bench(BenchKind.SafetyOnline);
+        o.Missing += a.Missing;
+        o.P["dValve"] = 0;   // 阀门卡住不开
+        Write(o, 0x01); Run(o, 60, () => a.Wrong > 0);
+        Check("超过 120% 还不断给压：记一次错", a.Wrong == 1 && a.LastProblem.Contains("120%"));
+        Run(o, 5); Check("同一次给压只记一次", a.Wrong == 1);
+        Write(o, 0x02); Run(o, 60);
+        Write(o, 0x01); o.SilentFor = 6; Run(o, 0.2);
+        Check("给压时 5 秒没有命令：记错", a.Wrong == 2 && a.LastProblem.Contains("5 秒"));
+
+        var p = Bench(BenchKind.Breath);
+        var r = CmdAudit.Check(new byte[] { 0x31, 1 }); p.PumpCommand(0x31, 1, r);
+        Check("没设流量就启动气泵：注意", r.Verdict == Verdict.Doubt);
+        a.Clear(); a.Add(CmdAudit.Check(new byte[] { 2 }));
+        Check("正常轮询只计数、不进表", a.Total == 1 && a.Take().Count == 0);
+    }
+
+    // 把一串继电器写入在真实气路里走一遍。每步「位图:等到什么」，返回判错的条数
+    static int Play(string steps, out string first)
+    {
+        var a = new CmdAudit(null);
+        var m = Bench(BenchKind.SafetyOffline);
+        m.Missing += a.Missing;
+        foreach (string st in steps.Split(' '))
+        {
+            int bits = Convert.ToInt32(st.Substring(0, 2), 16);
+            var r = CmdAudit.Check(new byte[] { 0x12, (byte)bits });
+            m.WriteRelays(bits, r); a.Add(r);
+            switch (st.Substring(2))
+            {
+                case "c": Run(m, 10, () => m.Hydraulic >= 5); break;    // 夹紧
+                case "p": Run(m, 60, () => m.Open); Run(m, 0.8); break; // 起跳
+                case "s": Run(m, 60, () => m.Pressure >= 0.9); break;   // 升到密封压力
+                case "v": Run(m, 90, () => m.Pressure < 0.01); break;   // 泄干净
+                case "h": Run(m, 0.4); break;                           // 泄到一半
+                case "w": Run(m, 6); break;                             // 等 6 秒
+                default: Run(m, 0.2); break;
+            }
+        }
+        first = a.LastProblem;
+        return a.Wrong + a.Doubt;
+    }
+
+    static void TestOrder()
+    {
+        Console.WriteLine("=== 动作顺序：流程图的标准顺序不报错，弄错任何一步都要抓到 ===");
+        string why;
+        Check("标准顺序（断回油→夹紧→泄→三次→密封→泄→松开）", Play("00 04c 00 02v 01p 02v 01p 02v 01p 02v 01s 00w 02v 0Av", out why) == 0);
+        Check("密封时补压不报错", Play("00 04c 00 01s 00 01 00 01 00 02v 0A", out why) == 0);
+        Check("升压中暂停再继续不报错", Play("04c 00 01 00w 01p 02v", out why) == 0);
+        var broken = new Dictionary<string, string>
+        {
+            { "漏了夹紧", "00 02v 01p 02v" },
+            { "两次给压之间漏了泄压", "00 04c 00 01p 00 01p 02v" },
+            { "没泄干净就给下一次", "00 04c 00 01p 02h 01p 02v" },
+            { "没泄压就松开", "00 04c 00 01p 08" },
+            { "先松开后泄压", "00 04c 00 01s 0A 02v" },
+            { "回油没断就夹紧", "08 0Cc 00 02v" },
+            { "回油没断就给压", "00 04c 08 09" },
+            { "开启后不断给压", "00 04c 00 01p 01w 02v" },
+            { "泄压时没断给压", "00 04c 00 01p 03v" },
+            { "用错一路（DY5）", "00 04c 00 11p 02v" },
+        };
+        foreach (var kv in broken) { int n = Play(kv.Value, out why); Check("抓到「" + kv.Key + "」：" + why, n > 0); }
+
+        Console.WriteLine("=== 脚本控制的真实气路 ===");
+        double t = 100;
+        var sb = NewBoard("bench");
+        sb.Audit = new CmdAudit(null); sb.Now = () => t;
+        var c = MiniJson.Parse(File.ReadAllText(sb.ControlPath)) as Dictionary<string, object>;
+        c["mode"] = "bench";
+        c["bench"] = new Dictionary<string, object> { { "kind", "offline" }, { "set", 1.6 }, { "reseat", 1.2 }, { "src", 5.0 }, { "range_08", 10.0 } };
+        ScriptBoard.WriteJsonAtomic(sb.ControlPath, c); sb.ReloadControl();
+        Action<int, double> go = (bits, sec) => { sb.Answer(new byte[] { 0x12, (byte)bits }, new CmdRecord()); for (double e = t + sec; t < e; t += 0.05) sb.Tick(); };
+        go(4, 1);
+        Check("液压 4 MPa 按 0~10 量程回", Math.Abs(sb.HydAdc / 32767.0 * 10 - sb.Real.Hydraulic) < 0.01 && sb.HydAdc > 10000);
+        go(0, 0.2); go(1, 12);
+        Check("升到 1.6 起跳", sb.Real.Pops > 0);
+        go(2, 1); sb.WriteStatus(true);
+        var st = MiniJson.Parse(File.ReadAllText(sb.StatusPath)) as Dictionary<string, object>;
+        Check("状态文件带动作顺序：" + st["relay_seq"], (string)st["relay_seq"] == "04 00 01 02");
+        ((Dictionary<string, object>)c["bench"])["hand"] = "supply"; c["relay_reset_seq"] = 5.0;
+        ScriptBoard.WriteJsonAtomic(sb.ControlPath, c); sb.ReloadControl(); sb.ReloadControl();
+        for (double e = t + 3; t < e; t += 0.05) sb.Tick();
+        double up = sb.Real.Pressure;
+        ((Dictionary<string, object>)c["bench"])["hand"] = "vent";
+        ScriptBoard.WriteJsonAtomic(sb.ControlPath, c); sb.ReloadControl();
+        for (double e = t + 3; t < e; t += 0.05) sb.Tick();
+        Check("人手开关阀：给压上升、泄压下降，动作顺序里没有继电器", up > 0.2 && sb.Real.Pressure < up && sb.Real.Order.Sequence == "");
+        Check("状态文件带真实压力和核对结果", st.ContainsKey("real_p") && st.ContainsKey("cmd_problems") && st.ContainsKey("sim_started"));
+    }
+
+    // 跟 board_sim.py 逐条比对用：照着文件里的操作走，每一步打印应答和状态（见 compare.py）
+    static void Replay(string opsFile, string dir)
+    {
+        double t = 1000;
+        Directory.CreateDirectory(dir);
+        var sb = new ScriptBoard(new ScriptOptions { Port = "COM9", ControlPath = Path.Combine(dir, "control.json"), StatusPath = Path.Combine(dir, "status.json") });
+        sb.Now = () => t; t += 0.0; sb.ResetClock();
+        var ci = System.Globalization.CultureInfo.InvariantCulture;
+        using (var w = new StreamWriter(Path.Combine(dir, "cs.txt")))
+            foreach (string line in File.ReadAllLines(opsFile))
+            {
+                string arg = line.Substring(2), reply = "-";
+                if (line[0] == 'C') { File.WriteAllText(sb.ControlPath, arg); sb.ReloadControl(); }
+                else if (line[0] == 'T') { t += double.Parse(arg, ci); sb.Tick(); }
+                else reply = Hex(sb.Handle(int.Parse(arg, ci)));
+                w.WriteLine(string.Join("|", reply, sb.RelayBits, sb.Adc, sb.HydAdc, sb.BubbleCount, sb.Pump.FlowSet, sb.Pump.Rpm(t), sb.PumpKpa.ToString("0.000", ci), sb.PumpLpm.ToString("0.000", ci)));
+            }
+    }
+
     static void Main(string[] args)
     {
+        if (args.Length == 3 && args[0] == "--replay") { Replay(args[1], args[2]); return; }
         if (args.Length > 0) { WorkRoot = args[0]; Directory.CreateDirectory(WorkRoot); }
         Console.WriteLine("=== ScriptBoard 协议应答表 ===");
         var sb = NewBoard("proto");
@@ -81,9 +381,9 @@ static class SelfTest
         // 写继电器 0x12 xx -> 12 <bits>，并改状态
         Check("写继电器 0x1205 -> 12 05", Eq(sb.Handle((0x12 << 8) | 0x05), 0x12, 0x05));
         Check("写继电器后 relay_bits=5", sb.RelayBits == 5);
-        Check("写继电器只取低5位 0x12FF -> 12 1F", Eq(sb.Handle((0x12 << 8) | 0xFF), 0x12, 0x1F));
+        Check("写继电器取低 7 位（DY1~DY6、DY8）0x12FF -> 12 7F", Eq(sb.Handle((0x12 << 8) | 0xFF), 0x12, 0x7F));
         // 未知命令 -> 00 00
-        Check("未知命令 0x33 -> 00 00", Eq(sb.Handle(0x33), 0x00, 0x00));
+        Check("未知命令 0x44 -> 00 00", Eq(sb.Handle(0x44), 0x00, 0x00));
 
         Console.WriteLine("=== FeedStream 成帧 ===");
         var sf = NewBoard("frame");
@@ -185,9 +485,19 @@ static class SelfTest
         st.WriteStatus(true);
         var status = MiniJson.Parse(File.ReadAllText(st.StatusPath)) as Dictionary<string, object>;
         Check("status.relay_bits=5", status != null && Convert.ToInt32((double)status["relay_bits"]) == 5);
-        Check("status.relay_text=00101", status != null && (string)status["relay_text"] == "00101");
+        Check("status.relay_text=0000101", status != null && (string)status["relay_text"] == "0000101");
         Check("status.adc=777", status != null && Convert.ToInt32((double)status["adc"]) == 777);
         Check("status.port=COM9", status != null && (string)status["port"] == "COM9");
+
+        TestLeak();
+        TestPump();
+        TestDy();
+        TestOfflineFlow();
+        TestTwoWay();
+        TestRelayFaults();
+        TestBreathPump();
+        TestAudit();
+        TestOrder();
 
         Console.WriteLine();
         Console.WriteLine("TOTAL pass=" + pass + " fail=" + fail);

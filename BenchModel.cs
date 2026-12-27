@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 
 namespace zgkk_sp_simulator
@@ -11,6 +12,9 @@ namespace zgkk_sp_simulator
 
     // 操作台上的动作，也是继电器分工表里的一行。真台子上 DY 还管什么定下来之后在这里加
     public enum Act { Supply, Vent, Clamp, Release }
+
+    // 继电器的毛病，序号跟 BenchConfig.RelayFaultNames 一一对应
+    public enum RelayFault { Ok, Offline, WriteFail, SupplyDead, VentDead, SupplyStuck }
 
     // 一台「假的台子」：一个容积，气从给压孔进、从泄压孔 / 开着的阀门 / 阀座的漏点出，
     // 压力按压缩空气经过固定孔径的流量算。只算数，不碰界面和串口。
@@ -47,9 +51,21 @@ namespace zgkk_sp_simulator
         int bubbles;            // 串口线程读、置零
         double bubbleAcc;
         volatile bool bubbleZeroed;
-        volatile int relayBits; // 校验台最近一次写来的继电器状态，bit n = DY n+1
+        volatile int relayBits; // 校验台最近一次写来的继电器状态，哪一位是哪一路见 BitOfDy
         double tempK = 298.15;
         int selfPhase;
+
+        // 气泵：数采板那一头的状态机。泵接在哪条气路上看参数 pumpTo：0 = 自己一条气路，1 = 校验气路（呼吸阀用它供气）
+        public readonly PumpUnit Pump = new PumpUnit();
+        readonly Stopwatch wall = Stopwatch.StartNew();   // 板子的 200 ms 按真实时间走，不跟模拟速度
+        double ownKpa;                                    // 独立气路的压力
+        public bool PumpOnTest { get { return V("pumpTo") == 1; } }
+        public double PumpKpa { get { return PumpOnTest ? Pressure * Scale / 1000 : ownKpa; } }
+        public double PumpLpm { get; private set; }       // 泵出口流量
+        public bool PumpPower { get { return Pump.Power(wall.Elapsed.TotalSeconds); } }
+        public bool PumpEnabled { get { return Pump.Enabled(wall.Elapsed.TotalSeconds); } }
+        public bool PumpWanted { get { return Pump.Wanted(wall.Elapsed.TotalSeconds); } }
+        public int PumpRpm { get { return Pump.Rpm(wall.Elapsed.TotalSeconds); } }
 
         // 给界面的一句话；warn = 校验台或操作有问题
         public event Action<string, bool> Event;
@@ -83,10 +99,23 @@ namespace zgkk_sp_simulator
             }
         }
 
-        // 这个动作分给了第几路 DY（1~8），没分是 0
+        // 数采板 V2.0 有 7 路：bit0~bit5 = DY1~DY6、bit6 = DY8，没有 DY7
+        public const int RelayMask = 0x7F;
+        public static readonly int[] DyNumbers = { 1, 2, 3, 4, 5, 6, 8 };
+        public static int BitOfDy(int dy) { return Array.IndexOf(DyNumbers, dy); }
+
+        // 夹紧台是不是继电器控制的液压。只有给压、泄压两路的机器是人手夹紧，不管液压
+        public bool HasHydraulic { get { return DyOf(Act.Clamp) > 0; } }
+
+        // 需要多大夹紧压力跟口径、油缸、整定压力有关，模拟器不知道，由参数「至少要夹到」给
+        bool NotClamped { get { return HasHydraulic && Hydraulic < V("clampMin"); } }
+
+        public RelayFault RelayTrouble { get { return (RelayFault)(int)V("relayFault"); } }
+
+        // 这个动作分给了第几路 DY，没分是 0
         public int DyOf(Act a) { return Array.IndexOf(Acts, a) < 0 ? 0 : (int)V(DyKey(a)); }
 
-        bool RelayOn(Act a, int bits) { int dy = DyOf(a); return dy >= 1 && dy <= 8 && (bits & (1 << (dy - 1))) != 0; }
+        bool RelayOn(Act a, int bits) { int b = BitOfDy(DyOf(a)); return b >= 0 && (bits & (1 << b)) != 0; }
 
         // 压缩空气经过孔径 d(mm) 从 pUp 流向 pDown（绝对压力 Pa）的质量流量 kg/s：
         // 压比够大是音速流（流量只跟上游压力有关），否则亚音速
@@ -111,7 +140,7 @@ namespace zgkk_sp_simulator
             switch (a)
             {
                 case Act.Supply:
-                    if (IsOffline && Hydraulic < 1 && !Supply) { Say("还没夹紧，不能给压", true); return; }
+                    if (NotClamped && !Supply) { Say("还没夹紧，不能给压", true); return; }
                     Supply = !Supply;
                     if (Supply) Vent = false;
                     Say(Supply ? ActName(a) : "停止" + ActName(a) + "（保压）");
@@ -133,6 +162,9 @@ namespace zgkk_sp_simulator
             }
         }
 
+        // 脚本替人开关阀门（手动校验用）：不看继电器
+        public void TurnByHand(bool supply, bool vent) { Mode = DriveMode.Hand; Supply = supply; Vent = vent; }
+
         // 呼吸阀换方向：有压力时不让换
         public void ToggleDirection()
         {
@@ -143,8 +175,8 @@ namespace zgkk_sp_simulator
 
         // ---------- 校验台发来的 ----------
 
-        // 串口线程：校验台写继电器。状态原样记下，这里只挑毛病；动作在下一步 Step 里生效
-        public void WriteRelays(int newBits)
+        // 串口线程：校验台写继电器。状态原样记下，这里只挑毛病（记进 rec）；动作在下一步 Step 里生效
+        public void WriteRelays(int newBits, CmdRecord rec = null)
         {
             int old = relayBits;
             relayBits = newBits;
@@ -155,21 +187,74 @@ namespace zgkk_sp_simulator
             // 挑毛病：一次写里的几条合成一句，免得后一条把前一条盖掉
             var bad = new List<string>();
             int known = 0;
-            foreach (Act a in Acts) { int dy = DyOf(a); if (dy >= 1) known |= 1 << (dy - 1); }
+            foreach (Act a in Acts) { int b = BitOfDy(DyOf(a)); if (b >= 0) known |= 1 << b; }
             int stray = newBits & ~known & ~old;
-            for (int n = 0; n < 8; n++)
-                if ((stray & (1 << n)) != 0) bad.Add("导通了 DY" + (n + 1) + "，这一路在分工表里没有分配动作");
-            if (RelayOn(Act.Supply, newBits) && RelayOn(Act.Vent, newBits)) bad.Add("给压和泄压同时导通（按泄压算）");
-            if (IsOffline)
+            for (int n = 0; n < DyNumbers.Length; n++)
+                if ((stray & (1 << n)) != 0) bad.Add("导通了 DY" + DyNumbers[n] + "，这一路在分工表里没有分配动作");
+            foreach (string s in bad) if (rec != null) rec.Blame(Verdict.Wrong, s);
+            foreach (KeyValuePair<Verdict, string> v in Order.Write(newBits, StateOf(newBits)))
             {
-                // 离线台的安全规则，出处 zgkk docs/ai/pages/ZGKK系统流程图.md 3.3.2
-                if (RelayOn(Act.Release, newBits) && RelayOn(Act.Clamp, newBits)) bad.Add("违反安全规则：液压输出和液压回油同时导通");
-                if (RelayOn(Act.Release, newBits) && !RelayOn(Act.Release, old) && Pressure * Scale > V("safeP") * 1e6)
-                    bad.Add("违反安全规则：校验压力 " + Fmt(Pressure) + " 高于人体安全压力时打开了液压回油（阀门带压放开）");
-                if (RelayOn(Act.Supply, newBits) && !RelayOn(Act.Supply, old) && Hydraulic < 1) bad.Add("还没夹紧（液压 " + Hydraulic.ToString("0.0") + " MPa）就给压了");
+                bad.Add(v.Value);
+                if (rec != null) rec.Blame(v.Key, v.Value);
             }
+            if (rec != null)
+            {
+                rec.Meaning = "写继电器 " + (on.Count == 0 && newBits == 0 ? "全断" : on.Count == 0 ? rec.Meaning.Replace("写继电器：", "") : string.Join("、", on.ToArray()));
+            }
+            // 下面这些不是校验台的错，只提示
+            RelayFault f = RelayTrouble;
+            if (f == RelayFault.SupplyDead && RelayOn(Act.Supply, newBits)) bad.Add("故障：给压阀不动作");
+            if (f == RelayFault.VentDead && RelayOn(Act.Vent, newBits)) bad.Add("故障：泄压阀不动作");
+            if (f == RelayFault.SupplyStuck && RelayOn(Act.Supply, old) && !RelayOn(Act.Supply, newBits)) bad.Add("故障：给压阀关不上");
             if (Mode != DriveMode.Relay && newBits != 0) bad.Add("现在不是「跟校验台」模式，继电器只记不动");
             if (bad.Count > 0) Say("校验台写继电器 " + newBits.ToString("X2") + "：" + string.Join("；", bad.ToArray()), true);
+        }
+
+        // ---------- 该断没断 ----------
+
+        public readonly FlowCheck Order = new FlowCheck();   // 动作顺序对不对
+        public double SilentFor;             // 多久没收到命令了，界面每一拍写进来；-1 = 不查
+        public event Action<Verdict, string> Missing; // 校验台该发命令没发
+
+        public BenchModel() { Order.Missing += (v, why) => { Say(why, true); Action<Verdict, string> e = Missing; if (e != null) e(v, why); }; }
+
+        FlowState StateOf(int bits)
+        {
+            return new FlowState
+            {
+                Supply = RelayOn(Act.Supply, bits), Vent = RelayOn(Act.Vent, bits), Clamp = RelayOn(Act.Clamp, bits), Release = RelayOn(Act.Release, bits),
+                P = Math.Abs(Pressure), Safe = V("safeP") * 1e6 / Scale, Set = V("set"), Fmt = Fmt,
+                Hydraulic = HasHydraulic, Hyd = Hydraulic, ClampMin = V("clampMin"), MustEmpty = IsOffline,
+            };
+        }
+
+        void Watch(double dt) { if (Mode == DriveMode.Relay) Order.Tick(dt, StateOf(relayBits), SilentFor); }
+
+        bool flowEverSet;   // 板子上电后设过流量没有
+
+        // 串口线程：气泵命令。跟「我来点 / 跟校验台」无关，哪种模式都照做
+        public byte[] PumpCommand(int op, int arg, CmdRecord rec = null)
+        {
+            if (op == PumpUnit.CmdFlow) flowEverSet = true;
+            if (op == PumpUnit.CmdRun && arg != 0 && !flowEverSet && rec != null)
+                rec.Blame(Verdict.Doubt, "没先设流量就启动，泵按默认的最低速转，几乎不出气");
+            bool was = PumpWanted;
+            byte[] reply = Pump.Handle(op, arg, wall.Elapsed.TotalSeconds);
+            if (op == PumpUnit.CmdFlow)
+                Say("气泵占空比设为 " + Pump.Duty + "%" + (arg > 100 ? "：发来的流量 " + arg + " 超过 100，按 100 算" : ""), arg > 100);
+            else if (op == PumpUnit.CmdRun && arg == 0) Say("气泵停止");
+            else if (op == PumpUnit.CmdRun && !was)
+                Say("气泵启动，占空比 " + Pump.Duty + "%" + (Pump.Duty == 99 ? "（最低速，几乎不出气；要快就把流量设小）" : ""));
+            return reply;
+        }
+
+        // 操作台上的【气泵】：按参数表里的占空比启动 / 停止
+        public void PressPump()
+        {
+            if (Mode != DriveMode.Hand) return;
+            if (PumpWanted) { PumpCommand(PumpUnit.CmdRun, 0); return; }
+            PumpCommand(PumpUnit.CmdFlow, (int)Math.Min(100, V("pumpPwm")));
+            PumpCommand(PumpUnit.CmdRun, 1);
         }
 
         // 串口线程：校验台发了气泡置零
@@ -200,6 +285,8 @@ namespace zgkk_sp_simulator
             ClearCounters();
             Pressure = 0; Hydraulic = 0; Open = false; Supply = Vent = Clamp = Negative = false;
             Lift = 0; Flow = 0; Time = 0; selfPhase = 0; relayBits = 0;
+            Pump.Reset(); ownKpa = 0; PumpLpm = 0; flowEverSet = false;
+            Order.Reset();
             tempK = V("tAmb") + 273.15; Sound = V("sBase"); OutletTempC = V("tAmb");
         }
 
@@ -212,8 +299,11 @@ namespace zgkk_sp_simulator
             int bits = relayBits;
             if (Mode == DriveMode.Relay)
             {
-                Vent = RelayOn(Act.Vent, bits);
-                Supply = RelayOn(Act.Supply, bits) && !Vent;
+                RelayFault f = RelayTrouble;
+                Vent = RelayOn(Act.Vent, bits) && f != RelayFault.VentDead;
+                // 关不上的给压阀：通过一次电就一直开着，泄压时也在进气
+                Supply = f == RelayFault.SupplyStuck ? Supply || RelayOn(Act.Supply, bits)
+                    : f != RelayFault.SupplyDead && RelayOn(Act.Supply, bits) && !RelayOn(Act.Vent, bits);
                 if (IsOffline)
                 {
                     Clamp = RelayOn(Act.Clamp, bits);
@@ -223,6 +313,7 @@ namespace zgkk_sp_simulator
             else if (Mode == DriveMode.Self) SelfDrive();
 
             if (IsOffline && Clamp) Hydraulic = Math.Min(V("hydMax"), Hydraulic + V("hydRise") * dt);
+            if (IsOffline) Hydraulic = Math.Max(0, Hydraulic - V("hydLeak") / 60 * dt);
 
             double set = V("set") * Scale, reseat = V("reseat") * Scale, vol = Math.Max(1e-6, V("vol") / 1000);
             double tAmb = V("tAmb") + 273.15, bubVol = Math.Max(0.01, V("bubVol"));
@@ -233,31 +324,50 @@ namespace zgkk_sp_simulator
             double leakFloor = Math.Max(SealPressure * Scale * 0.02, IsBreath ? 1 : 100);
             if (bubbleZeroed) { bubbleZeroed = false; bubbleAcc = 0; }
 
+            Pump.FullRpm = (int)V("pumpRpm");
+            Pump.NoFg = V("pumpFault") == 1;
+            Pump.Stalled = V("pumpFault") == 2;
+            double pumpSpeed = Pump.Speed(wall.Elapsed.TotalSeconds), pipeLeak = V("pipeLeak") * Scale / 60;
+            bool pumpHere = PumpOnTest;
+            if (pumpHere) ownKpa = 0;
+            else
+            {
+                PumpLpm = PumpUnit.CurveLpm(ownKpa) * pumpSpeed;
+                ownKpa = Math.Max(0, ownKpa + (PumpLpm - V("pumpLeak") * ownKpa) / 60 * Patm / 1000 / Math.Max(0.01, V("pumpTank")) * dt);
+            }
+
             const int n = 20;
             double h = dt / n, sign = Negative ? -1 : 1, g = Math.Abs(Pressure) * Scale, qValve = 0, qLeak = 0;
             for (int i = 0; i < n; i++)
             {
                 double pa = g + Patm;
                 double qin = Supply ? MassFlow(V("dIn"), V("src") * Scale + Patm, pa, tAmb) : 0;
+                if (pumpHere)
+                {
+                    // 呼吸阀负压方向：泵反过来抽气，走说明书曲线抽气那一侧
+                    PumpLpm = PumpUnit.CurveLpm(g / 1000, Negative) * pumpSpeed;
+                    qin += PumpLpm / 60000 * Rho0;
+                }
                 // 阀瓣抬起来多少，通径就开多少：起跳很快（约 20ms），回座慢一些（约 0.25s），所以回座后压力还会再掉一点
                 double liftMax = Math.Max(1e-6, V("lift"));
                 Lift += ((Open ? liftMax : 0) - Lift) * Math.Min(1, h / (Open ? 0.02 : 0.25));
                 qValve = MassFlow(V("dValve") * Math.Sqrt(Math.Max(0, Lift / liftMax)), pa, Patm, tempK);
                 qLeak = Open || Lift > liftMax * 0.02 || g <= leakFloor ? 0 : leakMass;
                 double qout = (Vent ? MassFlow(V("dOut"), pa, Patm, tempK) : 0) + qValve + qLeak;
-                double g2 = Math.Max(0, g + (qin - qout) * R * tempK / vol * h);
+                double g2 = Math.Max(0, g + ((qin - qout) * R * tempK / vol - pipeLeak) * h);
                 tempK += tempK * (K - 1) / K * (g2 - g) / pa * 0.35;   // 充气发热、放气变冷（打了折：容器壁会吸热）
                 tempK += (tAmb - tempK) * h / 6;                        // 慢慢回到环境温度
                 g = g2;
                 bubbleAcc += qLeak / Rho0 * 1e6 * h / bubVol;           // 漏出来的气（常压下的体积）÷ 一个气泡的体积
                 if (!Open && set > 0 && g >= set) { Open = true; Pops++; Say("阀门起跳 @ " + Fmt(g / Scale * sign) + "（第 " + Pops + " 次）"); }
-                else if (Open && g <= reseat) { Open = false; Say("阀门回座 @ " + Fmt(g / Scale * sign)); }
+                else if (Open && g <= reseat) { Open = false; Order.Popped(); Say("阀门回座 @ " + Fmt(g / Scale * sign)); }
             }
             int whole = (int)bubbleAcc;
             if (whole > 0) { bubbleAcc -= whole; if (Interlocked.Add(ref bubbles, whole) > 65535) Interlocked.Exchange(ref bubbles, 65535); }
 
             Pressure = g / Scale * sign;
             Time += dt;
+            Watch(dt);
 
             // 出口温度：目标 = 环境温度 + (介质温度 − 环境温度) × 开度。往介质那边走按「出口温度响应」，
             // 往回走（关阀后管子自己回温）慢 8 倍。呼吸阀没有这两个参数，就一直是环境温度
@@ -279,8 +389,8 @@ namespace zgkk_sp_simulator
         // 自己走：夹紧 → 给压到起跳 → 回座后泄到回座压力的六成 → 再给压……起跳 3 次后升到密封压力停住保压
         void SelfDrive()
         {
-            if (IsOffline) Clamp = true;
-            bool ready = !IsOffline || Hydraulic >= V("hydMax") * 0.9;
+            if (HasHydraulic) Clamp = true;
+            bool ready = !HasHydraulic || Hydraulic >= V("hydMax") * 0.9;
             double a = Math.Abs(Pressure);
             if (Pops >= 3)
             {

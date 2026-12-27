@@ -9,7 +9,7 @@ $work = Join-Path $root "..\TMP\zgkk_sp_simulator\selftest"
 if (Test-Path $work) { Remove-Item $work -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 $out = Join-Path $work "selftest.exe"
-& $csc -nologo -out:$out (Join-Path $PSScriptRoot "SelfTest.cs") (Join-Path $root "ScriptBoard.cs") (Join-Path $root "MiniJson.cs")
+& $csc -nologo -out:$out (Join-Path $PSScriptRoot "SelfTest.cs") (Join-Path $root "ScriptBoard.cs") (Join-Path $root "MiniJson.cs") (Join-Path $root "PumpUnit.cs") (Join-Path $root "CmdAudit.cs") (Join-Path $root "FlowCheck.cs") (Join-Path $root "BenchModel.cs") (Join-Path $root "BenchConfig.cs") -r:System.Runtime.Serialization.dll
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $out $work
 exit $LASTEXITCODE

@@ -9,8 +9,8 @@ using System.Runtime.Serialization.Json;
 namespace zgkk_sp_simulator
 {
     // 一个命令码上接的是什么
-    // None 加在最后：设置文件里存的是序号，前面的不能动
-    public enum ChanKind { Pressure, Hydraulic, Lift, Flow, Sound, Temp, BubbleCount, BubbleReset, Fixed, None }
+    // 设置文件里存的是序号：新的只能加在最后，前面的不能动
+    public enum ChanKind { Pressure, Hydraulic, Lift, Flow, Sound, Temp, BubbleCount, BubbleReset, Fixed, None, PumpPressure, PumpFlow }
 
     // 这一路现在的毛病
     public enum ChanFault { Ok, Zero, Full, Silent, Drift }
@@ -35,7 +35,7 @@ namespace zgkk_sp_simulator
         public bool IsManual { get { return Manual.HasValue; } }
 
         // 手改了原始值之后要不要「先回着、阀门一动就恢复」；其余的直接写进模型
-        public bool HoldsManual { get { return Kind == ChanKind.Lift || Kind == ChanKind.Flow || Kind == ChanKind.Sound; } }
+        public bool HoldsManual { get { return Kind == ChanKind.Lift || Kind == ChanKind.Flow || Kind == ChanKind.Sound || Kind == ChanKind.PumpPressure || Kind == ChanKind.PumpFlow; } }
 
         // 原始值换回物理量：Raw() 的反过来（不算抖动和故障）
         public double FromRaw(int raw)
@@ -45,7 +45,7 @@ namespace zgkk_sp_simulator
             return From + f * (To - From);
         }
 
-        public static readonly string[] KindNames = { "校验压力", "液压压力", "位移", "流量计", "声音", "温度计", "气泡计数", "气泡置零", "固定值", "-" };   // "-" = 这个命令码不接东西
+        public static readonly string[] KindNames = { "校验压力", "液压压力", "位移", "流量计", "声音", "温度计", "气泡计数", "气泡置零", "固定值", "-", "气泵压力", "气泵流量" };   // "-" = 这个命令码不接东西
         public static readonly string[] FaultNames = { "正常", "断线（回 0）", "顶到满值", "不回包", "零点漂了 +2%" };
 
         public int OpCode { get { int v; return int.TryParse(Op, NumberStyles.HexNumber, null, out v) ? v : -1; } }
@@ -61,6 +61,8 @@ namespace zgkk_sp_simulator
                 case ChanKind.Flow: return "m³/h";
                 case ChanKind.Sound: return "dB";
                 case ChanKind.Temp: return "℃";
+                case ChanKind.PumpPressure: return "kPa";
+                case ChanKind.PumpFlow: return "L/min";
                 case ChanKind.BubbleCount: return "个";
                 default: return "";
             }
@@ -76,6 +78,8 @@ namespace zgkk_sp_simulator
                 case ChanKind.Flow: return m.Flow;
                 case ChanKind.Sound: return m.Sound;
                 case ChanKind.Temp: return m.OutletTempC;
+                case ChanKind.PumpPressure: return m.PumpKpa;
+                case ChanKind.PumpFlow: return m.PumpLpm;
                 case ChanKind.BubbleCount: return m.Bubbles;
                 default: return 0;
             }
@@ -120,6 +124,8 @@ namespace zgkk_sp_simulator
         public string Group, Key, Name, Unit;
         public Func<BenchModel, bool> For;
         public bool AllowNegative;
+        public string[] Choices;       // 不为 null = 下拉选，存的是第几项
+        public bool IsPick { get { return IsDy || Choices != null; } }
         public bool IsDy { get { return Key.StartsWith("dy_"); } }
     }
 
@@ -131,6 +137,8 @@ namespace zgkk_sp_simulator
         [DataMember] public List<ChanRow> Rows = new List<ChanRow>();
         // 参数表每一行【－】【＋】选的倍数，键是参数的键；没记过的是 1 倍
         [DataMember] public Dictionary<string, double> Mult = new Dictionary<string, double>();
+        // 默认通道表的版本。旧的设置文件没有这一项（0），读进来时补上后来加的通道
+        [DataMember] public int RowsVer;
     }
 
     // 整个程序存在 bench_settings.json 里的东西：三种台子各一份，加上上次用的台子 / 模式 / 单位 / 串口
@@ -180,6 +188,13 @@ namespace zgkk_sp_simulator
             foreach (KeyValuePair<string, double> d in BenchConfig.DefaultParams(kind))
                 if (!s.P.ContainsKey(d.Key)) s.P[d.Key] = d.Value;
             if (s.Rows == null || s.Rows.Count == 0) s.Rows = BenchConfig.DefaultRows(kind);
+            else if (s.RowsVer < 1)
+                foreach (ChanRow r in BenchConfig.PumpRows(kind))   // 命令码已经被占用的不动
+                    if (!s.Rows.Any(o => o.OpCode == r.OpCode || o.Kind == r.Kind)) s.Rows.Add(r);
+            s.RowsVer = 1;
+            // 板子没有 DY7；旧设置里选了它的改成不用
+            foreach (Act a in Enum.GetValues(typeof(Act)))
+                if (s.P[BenchModel.DyKey(a)] == 7) s.P[BenchModel.DyKey(a)] = 0;
             if (s.Mult == null) s.Mult = new Dictionary<string, double>();   // 旧的 json 里没有这一项
             return s;
         }
@@ -208,6 +223,12 @@ namespace zgkk_sp_simulator
         static bool Offline(BenchModel m) { return m.IsOffline; }
         static bool Safety(BenchModel m) { return !m.IsBreath; }
 
+        public static readonly string[] RelayFaultNames = { "正常", "探不到板子", "写不进", "给压阀不动作", "泄压阀不动作", "给压阀关不上" };
+        public static readonly string[] PumpToNames = { "自己一路", "校验气路" };
+        public static readonly string[] PumpFaultNames = { "正常", "黄线断开", "泵不转" };
+
+        static ParamDef Pick(string group, string key, string name, string[] choices) { return new ParamDef { Group = group, Key = key, Name = name, Unit = "", For = Any, Choices = choices }; }
+
         static ParamDef D(string group, string key, string name, string unit, Func<BenchModel, bool> f = null, bool neg = false)
         {
             return new ParamDef { Group = group, Key = key, Name = name, Unit = unit, For = f ?? Any, AllowNegative = neg };
@@ -220,8 +241,12 @@ namespace zgkk_sp_simulator
             D("气路", "vol", "被充容积", "L"),
             D("气路", "dIn", "给压孔径", "mm"),
             D("气路", "dOut", "泄压孔径", "mm"),
+            // 跟气泡无关的漏气：试校验台的自动补压
+            D("气路", "pipeLeak", "管路漏压", "P/分"),
             D("气路", "hydMax", "液压上限", "MPa", Offline),
             D("气路", "hydRise", "液压上升速度", "MPa/s", Offline),
+            D("气路", "clampMin", "至少要夹到", "MPa", Offline),
+            D("气路", "hydLeak", "液压漏压", "MPa/分", Offline),
             D("被测阀门", "set", "整定压力", "P"),
             D("被测阀门", "reseat", "回座压力", "P"),
             D("被测阀门", "dValve", "开启后的通径", "mm"),
@@ -236,6 +261,13 @@ namespace zgkk_sp_simulator
             D("继电器分工", BenchModel.DyKey(Act.Vent), "泄压", ""),
             D("继电器分工", BenchModel.DyKey(Act.Clamp), "夹紧（液压输出）", "", Offline),
             D("继电器分工", BenchModel.DyKey(Act.Release), "松开（液压回油）", "", Offline),
+            Pick("继电器分工", "relayFault", "继电器故障", RelayFaultNames),
+            Pick("气泵（PWM）", "pumpTo", "气泵接到", PumpToNames),
+            D("气泵（PWM）", "pumpPwm", "手动启动占空比", "%"),
+            D("气泵（PWM）", "pumpRpm", "全速转速", "r/min"),
+            D("气泵（PWM）", "pumpTank", "自己一路的容积", "L"),
+            D("气泵（PWM）", "pumpLeak", "自己一路的漏气", "L/min/kPa"),
+            Pick("气泵（PWM）", "pumpFault", "气泵故障", PumpFaultNames),
             D("环境和干扰", "tAmb", "环境温度", "℃", null, true),
             D("环境和干扰", "sBase", "环境噪声", "dB"),
             D("环境和干扰", "jitter", "读数抖动", "±个数"),
@@ -257,21 +289,35 @@ namespace zgkk_sp_simulator
                 { BenchModel.DyKey(Act.Supply), 1 }, { BenchModel.DyKey(Act.Vent), 2 }, { BenchModel.DyKey(Act.Clamp), 3 }, { BenchModel.DyKey(Act.Release), 4 },
                 { "mediumT", 25 }, { "tRise", 1 },
                 { "tAmb", 25 }, { "sBase", 45 }, { "jitter", 0 }, { "delay", 0 }, { "safeP", 0.01 },
+                { "pipeLeak", 0 }, { "hydLeak", 0 }, { "clampMin", 0.1 }, { "relayFault", 0 },
+                // 气泵在呼吸阀台子上就是供气的，安全阀台子上单独一路（它最高只有 57.5 kPa）
+                { "pumpTo", br ? 1 : 0 }, { "pumpPwm", 0 }, { "pumpRpm", 6000 }, { "pumpTank", 0.5 }, { "pumpLeak", 0.02 }, { "pumpFault", 0 },
             };
         }
 
         static ChanRow R(string op, ChanKind kind, double from = 0, double to = 0) { return new ChanRow { Op = op, Kind = kind, From = from, To = to }; }
 
+        // 气泵的压力、流量：气泵自己只报转速，这两路是另接的传感器。01、03 跟气泵上位机 PumpTest 的默认一样，
+        // 呼吸阀台子的 03 已经是流量计，气泵流量放 04
+        public static List<ChanRow> PumpRows(BenchKind kind)
+        {
+            return new List<ChanRow> { R("01", ChanKind.PumpPressure, 0, 100), R(kind == BenchKind.Breath ? "04" : "03", ChanKind.PumpFlow, 0, 5) };
+        }
+
         // 默认的通道表。压力那几行的命令码和量程照校验台自带的传感器表（02/05/06/07 = 1 / 2.5 / 6 / 16 MPa），现场不一样就改
         public static List<ChanRow> DefaultRows(BenchKind kind)
         {
             if (kind == BenchKind.Breath)
-                return new List<ChanRow>
+            {
+                var b = new List<ChanRow>
                 {
                     R("02", ChanKind.Pressure, -10000, 10000), R("05", ChanKind.Pressure, -50000, 50000),
                     R("03", ChanKind.Flow, 0, 100), R("0B", ChanKind.Temp, -50, 150),
                     R("09", ChanKind.BubbleCount), R("10", ChanKind.BubbleReset),
                 };
+                b.AddRange(PumpRows(kind));
+                return b;
+            }
             var rows = new List<ChanRow>
             {
                 R("02", ChanKind.Pressure, 0, 1), R("05", ChanKind.Pressure, 0, 2.5), R("06", ChanKind.Pressure, 0, 6), R("07", ChanKind.Pressure, 0, 16),
@@ -280,6 +326,7 @@ namespace zgkk_sp_simulator
                 R("0A", ChanKind.Sound, 30, 130), R("0B", ChanKind.Temp, -50, 200),
             };
             if (kind == BenchKind.SafetyOffline) rows.Insert(4, R("08", ChanKind.Hydraulic, 0, 40));
+            rows.AddRange(PumpRows(kind));
             return rows;
         }
 
