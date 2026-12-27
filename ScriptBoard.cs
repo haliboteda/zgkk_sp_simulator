@@ -46,6 +46,7 @@ namespace zgkk_sp_simulator
         readonly string startedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture);
         double lastTick;
         double lastStatus;
+        int lastStatusAdc, lastStatusHyd;
         int? lastStatusBits;        // null = 还没写过状态，第一次一定写
         object relayResetSeq;       // 上一次见过的 relay_reset_seq
         bool haveResetSeq;
@@ -180,11 +181,14 @@ namespace zgkk_sp_simulator
 
         public void WriteStatus(bool force = false)
         {
-            if (lastStatusBits == null || RelayBits != lastStatusBits.Value) force = true;
+            // 继电器或压力变了马上写：上位机读到新值就会动，脚本跟着来读，不能读到旧的
+            if (lastStatusBits == null || RelayBits != lastStatusBits.Value || Adc != lastStatusAdc || HydAdc != lastStatusHyd) force = true;
             double now = Now();
             if (!force && (now - lastStatus) < StatusMinInterval) return;
             lastStatus = now;
             lastStatusBits = RelayBits;
+            lastStatusAdc = Adc;
+            lastStatusHyd = HydAdc;
 
             var bits = new StringBuilder(7);
             for (int b = 6; b >= 0; b--) bits.Append(((RelayBits >> b) & 1) == 1 ? '1' : '0');
