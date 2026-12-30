@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using zgkk_sp_simulator;
 
 static class SelfTest
@@ -128,6 +129,70 @@ static class SelfTest
         Check("给压分给 DY8：写 40 就给压", m.Supply && lastWarn == null);
     }
 
+    static void TestFollowStation()
+    {
+        Console.WriteLine("=== 整定压力跟校验台 ===");
+        string f = Path.Combine(WorkRoot, "sim_sync_test.json");
+        if (File.Exists(f)) File.Delete(f);
+        var st = new StationSync(f);
+        Check("没有文件：当没有", !st.Poll());
+        File.WriteAllText(f, "{\"set_mpa\":1.");
+        Check("写到一半：当没有", !st.Poll());
+        File.WriteAllText(f, "{\"set_mpa\":1.5,\"valve\":\"V-1\",\"time\":\"x\"}");
+        Check("读到要求整定压力和阀门编号", st.Poll() && st.SetMPa == 1.5 && st.Valve == "V-1");
+        Check("没新写就不再报，手改的值不会被盖掉", !st.Poll());
+        Check("重新选文件：马上用最近一次的", new StationSync(f).Poll());
+        Check("没选文件、路径乱写：不同步也不报错", !new StationSync("").Poll() && !new StationSync("a|<b").Poll());
+        var m = Bench(BenchKind.SafetyOffline);
+        m.P["set"] = 1; m.P["reseat"] = 0.6;
+        Check("起跳 = 要求的，回座按原比例，气源 2 倍", m.FollowStation(1.5) && m.P["set"] == 1.5 && m.P["reseat"] == 0.9 && m.P["src"] == 3);
+        m.P["popPct"] = 130;
+        Check("实际起跳 130%：要求 1.0 → 1.3 才开", m.FollowStation(1.0) && m.P["set"] == 1.3 && m.P["reseat"] == 0.78);
+        m.P["popPct"] = 0;
+        Check("填 0 不改", !m.FollowStation(1.0) && m.P["set"] == 1.3);
+        File.WriteAllText(f, "{\"set_mpa\":1.6}");
+        st = new StationSync(f);
+        Check("只有整定压力的旧格式也认", st.Poll() && st.SetMPa == 1.6 && st.Sensors.Count == 0 && st.Jobs.Count == 0);
+        Check("旧格式没写类型、自动：都当没有", st.Type == "" && st.Auto == null && st.Run == "");
+        File.WriteAllText(f, "{\"type\":\"offline\",\"unit\":\"kgf/cm²\",\"auto\":true,\"test\":\"密封试验·气泡\",\"run\":\"r1\",\"set_mpa\":1.0}");
+        st = new StationSync(f);
+        Check("阀门类型、单位、自动、测什么", st.Poll() && st.Type == "offline" && st.Unit == "kgf/cm²" && st.Auto == true && st.Test == "密封试验·气泡" && st.Run == "r1");
+        File.WriteAllText(f, "{\"set_pa\":-295.0,\"valve\":null}");
+        st = new StationSync(f);
+        Check("呼吸阀负压；没有阀门编号也行", st.Poll() && st.SetPa == -295 && st.SetMPa == 0 && st.Valve == "");
+        using (new FileStream(f, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)) Check("校验台正开着写也能读", new StationSync(f).Poll());
+        File.WriteAllText(f, "{\"type\":\"offline\",\"run\":\"r2\",\"relay\":{\"supply\":1,\"vent\":2,\"clamp\":3,\"release\":8},\"clamp_min\":4.0,\"pop_pct\":150,\"set_mpa\":1.0,"
+            + "\"inputs\":{\"公称通径\":\"50 mm\",\"密封时长\":\"1 分\"},\"sensors\":[{\"op\":\"05\",\"kind\":\"Pressure\",\"from\":0.0,\"to\":2.5,\"invert\":true},{\"op\":\"0A\",\"kind\":\"BubbleReset\",\"from\":null,\"to\":null,\"invert\":false},{\"op\":\"03\",\"kind\":\"Flow\",\"from\":-4.5,\"to\":4.5,\"invert\":false}]}");
+        st = new StationSync(f);
+        Check("继电器分工、夹紧压力、填的内容", st.Poll() && st.Jobs["dy_release"] == 8 && st.ClampMin == 4 && st.PopPct == 150 && st.Inputs == "公称通径 50 mm，密封时长 1 分");
+        var mine = BenchConfig.DefaultRows(BenchKind.SafetyOffline);
+        mine.Find(r => r.OpCode == 5).Fault = ChanFault.Silent;
+        var rows = StationSync.Merge(mine, st.Sensors);
+        var p5 = rows.Find(r => r.OpCode == 5);
+        Check("校验台的行照搬、不能改，故障设置留着", rows.Count(r => r.Station) == 3 && p5.To == 2.5 && p5.Invert && p5.Fault == ChanFault.Silent);
+        Check("命令码撞了以校验台为准：0A 是气泡置零，不再是声音", rows.Count(r => r.OpCode == 0x0A) == 1 && rows.Find(r => r.OpCode == 0x0A).Kind == ChanKind.BubbleReset);
+        Check("校验台没有的压力通道去掉，气泵压力、温度留着", rows.Count(r => r.Kind == ChanKind.Pressure) == 1 && rows.Exists(r => r.Kind == ChanKind.PumpPressure) && rows.Exists(r => r.Kind == ChanKind.Temp));
+        var fl = rows.Find(r => r.Kind == ChanKind.Flow);
+        Check("流量零点对齐到量程中间", fl.From == -fl.To && fl.To > 0);
+        Check("再同步一次结果不变", StationSync.Merge(rows, st.Sensors).Count == rows.Count);
+        var hm = Bench(BenchKind.SafetyOffline);
+        hm.P["hydMax"] = 10; hm.P["clampMin"] = 9.5;
+        Check("液压上限：比要夹到的 110% 低就算不够，值不动", hm.HydMaxTooLow(10.45) && hm.P["hydMax"] == 10 && !hm.HydMaxTooLow(0));
+        hm.P["hydMax"] = 11; Check("改大就够了", !hm.HydMaxTooLow(10.45));
+        hm.P["hydMax"] = 1; hm.P["dy_clamp"] = 0; Check("没配液压不管", !hm.HydMaxTooLow(10.45));
+        File.WriteAllText(f, "{\"type\":\"breath\",\"run\":\"r3\"}");
+        Check("还没开始测量：只有类型也认", new StationSync(f).Poll());
+        var hold = Bench(BenchKind.SafetyOffline);
+        Check("继电器测试：起跳点抬到 150%", hold.FollowStation(1.0, 150) && hold.P["set"] == 1.5 && hold.P["src"] == 2.25);
+        var b = Bench(BenchKind.Breath);
+        b.P["set"] = 1500; b.P["reseat"] = 1200;
+        Check("呼吸阀：起跳取绝对值、气源 4 倍", b.FollowStation(-295) && b.P["set"] == 295 && b.P["reseat"] == 236 && b.P["src"] == 1180);
+        Run(b, 0.1); Check("没有压力就换到负压方向", b.Negative);
+        b.WriteRelays(0x01); Check("负压方向升到起跳", Run(b, 60, () => b.Open) && b.Pressure < 0);
+        b.FollowStation(900); Run(b, 0.05); Check("有压力先不换方向", b.Negative);
+        b.WriteRelays(0x02); Check("泄掉以后换到正压", Run(b, 120, () => !b.Negative));
+    }
+
     static void TestOfflineFlow()
     {
         Console.WriteLine("=== 离线台四路全流程 ===");
@@ -152,6 +217,12 @@ static class SelfTest
         m.P["hydLeak"] = 3; hyd = m.Hydraulic; Run(m, 60);
         Check("液压漏压 3 MPa/分", Math.Abs(hyd - m.Hydraulic - 3) < 0.05);
         Check("正常流程没有一条报警", lastWarn == null);
+        Check("指示灯：夹住了、继电器断着，夹紧也亮", m.RelayBits == 0 && m.Working(Act.Clamp) && !m.Working(Act.Vent));
+        m.WriteRelays(0x02); Check("指示灯：泄压时泄压亮", m.Working(Act.Vent));
+        Run(m, 60, () => m.Pressure < 0.005); Check("指示灯：泄空了泄压灭，继电器还通着", !m.Working(Act.Vent) && m.RelayBits == 2);
+        m.WriteRelays(0x0A); Run(m, 0.2); Check("回油要几秒：回油亮、夹紧灭", m.Working(Act.Release) && !m.Working(Act.Clamp) && m.Hydraulic > 0);
+        Run(m, 10); Check("回完：液压 0，回油灭", m.Hydraulic == 0 && !m.Working(Act.Release));
+        m.WriteRelays(0x04); Run(m, 10); m.WriteRelays(0x01); Run(m, 10); m.WriteRelays(0x00); lastWarn = null;
         m.WriteRelays(0x08);
         Check("带压开回油要报警", lastWarn != null && lastWarn.Contains("带压松开"));
     }
@@ -492,6 +563,7 @@ static class SelfTest
         TestLeak();
         TestPump();
         TestDy();
+        TestFollowStation();
         TestOfflineFlow();
         TestTwoWay();
         TestRelayFaults();

@@ -68,6 +68,7 @@
     <Compile Include="CmdAudit.cs" />
     <Compile Include="FlowCheck.cs" />
     <Compile Include="PumpUnit.cs" />
+    <Compile Include="StationSync.cs" />
     <Compile Include="ScriptBoard.cs" />
     <Compile Include="MiniJson.cs" />
     <Compile Include="Channel.cs" />

@@ -89,6 +89,7 @@ namespace zgkk_sp_simulator
             if (scriptBoard != null) scriptBoard.Audit = audit;
             model.Missing += audit.Missing;
             BuildLogPanel();
+            BuildSync();
 
             loading = true;
             cbUnit.SelectedIndex = Math.Max(0, Math.Min(BenchConfig.UnitNames.Length - 1, settings.Unit));
@@ -338,7 +339,9 @@ namespace zgkk_sp_simulator
             rows = setup.Rows;
             model.ResetAll();
             ClearHistory();
-            cbUnit.Enabled = !model.IsBreath;
+            foreach (ChanRow r in rows) r.Station = false;
+            ShowLocks();
+            syncPanel.Enabled = scriptBoard == null;
             BuildOps();
             BuildParamGrid();
             BuildChanGrid();
@@ -346,6 +349,8 @@ namespace zgkk_sp_simulator
             ShowMode();
             loading = false;
             ShowStatus("台子：" + BenchConfig.BenchNames[(int)model.Kind], false);
+            ApplyConfig();
+            ApplyStation();
         }
 
         // ---------- 操作台 ----------
@@ -357,6 +362,7 @@ namespace zgkk_sp_simulator
             foreach (Act a in model.Acts)
                 if (model.HasHydraulic || a != Act.Clamp && a != Act.Release) opsPanel.Controls.Add(OpButton(model.ActName(a), a));
             opsPanel.Controls.Add(OpButton("气泵", "pump"));
+            opsPanel.Controls.Add(OpButton("气泡 +1", "bubble"));
             if (model.IsBreath) opsPanel.Controls.Add(OpButton("换方向", "dir"));
             opsPanel.Height = (opsPanel.Controls.Count + 1) / 2 * 46;   // 两个一排，有几排占几排的高度
         }
@@ -368,7 +374,7 @@ namespace zgkk_sp_simulator
                 Text = text, Tag = tag, Size = new Size(141, 40), Margin = new Padding(0, 0, 6, 6), FlatStyle = FlatStyle.Flat,
                 Font = new Font(Font.FontFamily, 12F, FontStyle.Bold), Name = "op_" + tag,
             };
-            b.Click += (s, e) => { if (tag is Act) model.Press((Act)tag); else if ((string)tag == "pump") model.PressPump(); else model.ToggleDirection(); };
+            b.Click += (s, e) => { if (tag is Act) model.Press((Act)tag); else if ((string)tag == "pump") model.PressPump(); else if ((string)tag == "bubble") model.AddBubble(); else model.ToggleDirection(); };
             return b;
         }
 
@@ -377,6 +383,7 @@ namespace zgkk_sp_simulator
             bool hand = model.Mode == DriveMode.Hand;
             foreach (Button b in opsPanel.Controls)
             {
+                if (b.Tag as string == "bubble") continue;   // 气泡哪种模式都由人点
                 b.Enabled = hand;
                 bool on = false, hot = false;
                 if (b.Tag is Act)
@@ -480,6 +487,7 @@ namespace zgkk_sp_simulator
                 }
                 else StepTip(i);
                 ShowParam(i);
+                if (Locked(d.Key)) LockParam(i);
             }
             paramGrid.ClearSelection();
         }
@@ -520,7 +528,10 @@ namespace zgkk_sp_simulator
             }
             else if (d.Choices != null) model.P[d.Key] = Math.Max(0, Array.IndexOf(d.Choices, text));
             else if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out v) && !double.IsNaN(v) && !double.IsInfinity(v))
+            {
                 model.P[d.Key] = v;
+                if (d.Key == "popPct") ApplyStation();
+            }
             else
             {
                 ShowStatus("「" + d.Name + "」要填数字", true);
@@ -622,7 +633,7 @@ namespace zgkk_sp_simulator
         {
             if (row < 0 || row >= paramRows.Count) return false;
             ParamDef d = paramRows[row];
-            if (d == null || d.IsPick) return false;
+            if (d == null || d.IsPick || Locked(d.Key)) return false;
             double v = Math.Round(model.P[d.Key] + dir * MultOf(d), 6);   // 去掉 0.1+0.2 那种尾巴
             bool floor = !d.AllowNegative && v <= 0;
             if (floor) v = 0;
@@ -630,6 +641,7 @@ namespace zgkk_sp_simulator
             model.P[d.Key] = v;
             loading = true; ShowParam(row); loading = false;
             dirty = true;
+            if (d.Key == "popPct") ApplyStation();
             return !floor;
         }
 
@@ -645,6 +657,8 @@ namespace zgkk_sp_simulator
         // ---------- 继电器灯 ----------
 
         // 7 路一排（板子没有 DY7），最后一格是气泵。分了动作的写着管什么、校验台导通了就亮绿；没分动作的是灰的，不反馈
+        // 指示灯：颜色 = 这个动作现在起没起作用（BenchModel.Working），● = 继电器通着。每 50 ms 刷新，只看不点
+        readonly ToolTip lampTip = new ToolTip();
         void BuildLamps()
         {
             lampPanel.Controls.Clear();
@@ -656,10 +670,11 @@ namespace zgkk_sp_simulator
                 foreach (Act a in model.Acts) if (model.DyOf(a) == n) act = a;
                 lamps[i] = new Label
                 {
-                    Text = "DY" + n + (act.HasValue ? " " + model.ActName(act.Value) : ""), Tag = act.HasValue, Name = "lamp" + n,
-                    Size = new Size(act.HasValue ? 92 : 46, 24), Margin = new Padding(0, 0, 4, 0), TextAlign = ContentAlignment.MiddleCenter,
+                    Text = "DY" + n + (act.HasValue ? " " + model.ActName(act.Value) : ""), Tag = act, Name = "lamp" + n,
+                    Size = new Size(act.HasValue ? 100 : 52, 24), Margin = new Padding(0, 0, 4, 0), TextAlign = ContentAlignment.MiddleCenter,
                     BackColor = Color.Gainsboro, ForeColor = act.HasValue ? Color.Black : Color.DarkGray,
                 };
+                lampTip.SetToolTip(lamps[i], "指示灯，不能点。" + (act.HasValue ? "绿 = 正在" + model.ActName(act.Value) + (act == Act.Clamp ? "或已经夹住" : "") + "，灰 = 没有" : "没分配动作，橙 = 校验台却通了这一路") + "。带 ● = 这一路继电器现在通着");
                 lampPanel.Controls.Add(lamps[i]);
             }
             pumpLamp = new Label
@@ -675,8 +690,11 @@ namespace zgkk_sp_simulator
             int bits = model.RelayBits;
             for (int n = 0; n < lamps.Length; n++)
             {
-                bool on = (bool)lamps[n].Tag && (bits & (1 << n)) != 0;
-                Color c = on ? Color.LimeGreen : Color.Gainsboro;
+                bool on = (bits & (1 << n)) != 0;
+                var act = (Act?)lamps[n].Tag;
+                Color c = act.HasValue ? (model.Working(act.Value) ? Color.LimeGreen : Color.Gainsboro) : on ? Color.Orange : Color.Gainsboro;
+                string text = (on ? "● " : "") + "DY" + BenchModel.DyNumbers[n] + (act.HasValue ? " " + model.ActName(act.Value) : "");
+                if (lamps[n].Text != text) lamps[n].Text = text;
                 if (lamps[n].BackColor != c) lamps[n].BackColor = c;
             }
             // K6 吸合、PWM_EN 还没拉高的 200 ms 里是黄的
@@ -715,6 +733,17 @@ namespace zgkk_sp_simulator
                 c.Style.BackColor = off ? Color.FromArgb(240, 240, 240) : Color.White;
                 c.Style.ForeColor = off ? Color.FromArgb(240, 240, 240) : Color.Black;
             }
+            foreach (int col in new[] { 0, 1, 4 })
+            {
+                chanGrid.Rows[i].Cells[col].ReadOnly = r.Station;
+                chanGrid.Rows[i].Cells[col].Style.ForeColor = r.Station ? Color.Gray : Color.Black;
+            }
+            if (r.Station) foreach (int col in new[] { 2, 3 })
+            {
+                chanGrid.Rows[i].Cells[col].ReadOnly = true;
+                if (r.HasRange) chanGrid.Rows[i].Cells[col].Style.ForeColor = Color.Gray;
+            }
+            for (int col = 0; col < 5; col++) chanGrid.Rows[i].Cells[col].ToolTipText = r.Station ? LockTip : "";
             chanGrid.Rows[i].Cells[7].ReadOnly = r.Kind == ChanKind.BubbleReset || r.Kind == ChanKind.None;   // 置零只回 1 字节 00、「-」固定回 00 00，都没有可改的值
         }
 
@@ -793,6 +822,7 @@ namespace zgkk_sp_simulator
         private void btnDelRow_Click(object sender, EventArgs e)
         {
             if (chanGrid.CurrentCell == null || chanGrid.CurrentCell.RowIndex >= rows.Count) { ShowStatus("先点一下要删的那一行", true); return; }
+            if (rows[chanGrid.CurrentCell.RowIndex].Station) { ShowStatus("这一路是从校验台同步来的，不能删；要删先点【不同步】", true); return; }
             chanGrid.EndEdit();
             rows.RemoveAt(chanGrid.CurrentCell.RowIndex);
             loading = true; BuildChanGrid(); loading = false;
@@ -954,7 +984,197 @@ namespace zgkk_sp_simulator
             ShowOps();
             ShowLamps();
             curve.Invalidate();
-            if (++tick % 10 == 0 && dirty) { dirty = false; settings.Save(); }
+            if (++tick % 2 == 0 && station.Poll()) OnStation();   // 100 ms 看一次文件变没变
+            if (tick % 10 == 0) MarkHydMax();
+            if (tick % 10 == 0 && dirty) { dirty = false; settings.Save(); }
+        }
+
+        // 液压上限不够：那一行标红、底下提示一次，值不动，等人改。改够了自己恢复
+        bool hydLow;
+        void MarkHydMax()
+        {
+            int row = paramRows.FindIndex(d => d != null && d.Key == "hydMax");
+            if (row < 0) { hydLow = false; return; }
+            double at = Following ? station.ClampAt : 0, need = Math.Max(at, model.P["clampMin"]);
+            bool low = model.HydMaxTooLow(at);
+            string why = "液压上限 " + model.P["hydMax"].ToString("0.###") + " MPa 不够：要夹到 " + need.ToString("0.###") + " MPa，校验台会一直等夹紧。请把液压上限改大";
+            loading = true;
+            DataGridViewRow g = paramGrid.Rows[row];
+            g.Cells[0].Value = low ? "液压上限 不够" : "液压上限";
+            foreach (int c in new[] { 0, ValCol })
+            {
+                g.Cells[c].Style.ForeColor = low ? Color.White : Color.Black;
+                g.Cells[c].Style.BackColor = low ? Color.Red : Color.Empty;
+                g.Cells[c].ToolTipText = low ? why : "";
+            }
+            loading = false;
+            if (low && !hydLow) ShowStatus(why, true);
+            hydLow = low;
+        }
+
+        // ---------- 跟校验台同步 ----------
+
+        // 选了文件就同步，没选（或点【不同步】）就不同步
+        StationSync station = new StationSync("");
+        readonly Panel syncPanel = new Panel { Name = "syncPanel", Dock = DockStyle.Top, Height = 100 };
+        readonly TextBox syncPath = new TextBox { Name = "syncPath", ReadOnly = true, Location = new Point(76, 3) };
+        readonly Label syncNote = new Label { Name = "syncNote", Location = new Point(0, 32), Height = 64, AutoEllipsis = true };
+
+        void BuildSync()
+        {
+            var pick = new Button { Name = "syncPick", Text = "选择…", Size = new Size(64, 26) };
+            var off = new Button { Name = "syncOff", Text = "不同步", Size = new Size(64, 26) };
+            pick.Click += (s, e) => PickSync();
+            off.Click += (s, e) => UseSync("");
+            syncPanel.Controls.AddRange(new Control[] { new Label { Text = "同步文件", Location = new Point(0, 6), Size = new Size(74, 22) }, syncPath, pick, off, syncNote });
+            Action fit = () =>
+            {
+                off.Location = new Point(syncPanel.ClientSize.Width - 68, 2);
+                pick.Location = new Point(off.Left - 68, 2);
+                syncPath.Width = Math.Max(40, pick.Left - syncPath.Left - 4);
+                syncNote.Width = syncPanel.ClientSize.Width;
+            };
+            syncPanel.Resize += (s, e) => fit();
+            leftPanel.Controls.Add(syncPanel);
+            leftPanel.Controls.SetChildIndex(syncPanel, 1);   // 停在模式说明和参数表中间
+            fit();
+            UseSync(settings.SyncFile);
+        }
+
+        void PickSync()
+        {
+            using (var d = new OpenFileDialog { Title = "选校验台 exe 同目录的 " + StationSync.FileName, Filter = "同步文件|*.json", FileName = StationSync.FileName, CheckFileExists = false })   // 校验台没进过测量时还没有这个文件
+            {
+                if (station.On) try { d.InitialDirectory = System.IO.Path.GetDirectoryName(settings.SyncFile); } catch (ArgumentException) { }
+                if (d.ShowDialog(this) == DialogResult.OK) UseSync(d.FileName);
+            }
+        }
+
+        void UseSync(string file)
+        {
+            settings.SyncFile = syncPath.Text = file ?? "";
+            syncPath.SelectionStart = syncPath.Text.Length;   // 路径长，露出后半截
+            dirty = true;
+            station = new StationSync(settings.SyncFile);
+            syncNote.Text = station.On ? "跟校验台：等校验台进测量" : "没选文件，台子、单位、整定压力都用手选手填的";
+            stationRun = null;
+            Unlock();
+        }
+
+        string stationRun;
+
+        // 校验台写了一次：新开始一次测量就换台子、模式、单位、参数，之后手改的照样算数；同一次测量里只更新「测什么」
+        void OnStation()
+        {
+            if (station.Run.Length > 0 && station.Run == stationRun) { ShowSyncNote(); return; }
+            stationRun = station.Run;
+            // 自动 = 继电器说了算；人升压时继电器不动，得在这里点。「自己走」是人特意选的，手动时不改
+            if (station.Auto == true) rbRelay.Checked = true;
+            else if (station.Auto == false && model.Mode == DriveMode.Relay) rbHand.Checked = true;
+            int unit = Array.IndexOf(BenchConfig.UnitShort, station.Unit);
+            if (unit >= 0) cbUnit.SelectedIndex = unit;
+            int kind = Array.IndexOf(TypeNames, station.Type);
+            if (kind >= 0 && kind != cbBench.SelectedIndex)
+            {
+                int bits = model.RelayBits;
+                cbBench.SelectedIndex = kind;                    // 换台子会全部复位，里面会照新台子改参数
+                if (bits != 0) model.WriteRelays(bits);          // 校验台这时可能已经发过继电器，状态不能丢
+            }
+            else
+            {
+                ApplyConfig();
+                ApplyStation();
+            }
+            ShowSyncNote();
+        }
+
+        // ---------- 同步来的不能改 ----------
+        // 台子、单位、整定压力、继电器分工、至少要夹到、传感器通道以校验台为准，要改去校验台改；
+        // 气源、孔径、回座、故障这些校验台没有的，照样能改。想让阀门不按要求起跳，改「实际起跳 = 要求的 %」
+
+        const string LockTip = "跟校验台同步，不能在这里改；要手填先点【不同步】";
+
+        // 收到过这种台子的数据
+        bool Following { get { return station.On && stationRun != null && Array.IndexOf(TypeNames, station.Type) == (int)model.Kind; } }
+        static readonly string[] TypeNames = { "online", "offline", "breath" };   // 顺序同 BenchKind
+
+        bool Locked(string key)
+        {
+            return Following && (key == "set" ? station.SetMPa > 0 || station.SetPa != 0 : key == "clampMin" ? station.ClampMin > 0 : station.Jobs.ContainsKey(key));
+        }
+
+        void LockParam(int row)
+        {
+            foreach (DataGridViewCell cell in paramGrid.Rows[row].Cells)
+            {
+                cell.ReadOnly = true;
+                cell.Style.ForeColor = Color.Gray;
+                cell.ToolTipText = LockTip;
+            }
+        }
+
+        void ShowLocks()
+        {
+            cbBench.Enabled = !Following;
+            cbUnit.Enabled = !model.IsBreath && !(Following && Array.IndexOf(BenchConfig.UnitShort, station.Unit) >= 0);
+        }
+
+        void Unlock()
+        {
+            if (rows == null || model.P == null || !model.P.ContainsKey("set")) return;   // 窗口刚建，还没载入台子
+            foreach (ChanRow r in rows) r.Station = false;
+            Rebuild();
+        }
+
+        void Rebuild()
+        {
+            loading = true;
+            BuildOps();
+            BuildParamGrid();
+            BuildChanGrid();
+            BuildLamps();
+            loading = false;
+            ShowLocks();
+        }
+
+        // 传感器通道、继电器分工、夹紧压力：换成校验台的
+        void ApplyConfig()
+        {
+            if (!Following) return;
+            if (station.Sensors.Count > 0)
+            {
+                List<ChanRow> merged = StationSync.Merge(rows, station.Sensors);
+                rows.Clear();
+                rows.AddRange(merged);
+            }
+            foreach (KeyValuePair<string, double> kv in station.Jobs) model.P[kv.Key] = kv.Value;
+            if (station.ClampMin > 0) model.P["clampMin"] = station.ClampMin;
+            dirty = true;
+            Rebuild();
+        }
+
+        string stationAsk = "";
+        readonly ToolTip syncTip = new ToolTip();
+        void ShowSyncNote()
+        {
+            syncNote.Text = "跟校验台：" + (station.Test.Length > 0 ? station.Test : "测量") + (station.Auto == null ? "" : station.Auto.Value ? "，自动" : "，手动") + (stationAsk.Length > 0 ? "\r\n" + stationAsk : "") + (station.Inputs.Length > 0 ? "\r\n" + station.Inputs : "");
+            syncTip.SetToolTip(syncNote, syncNote.Text);
+        }
+
+        void ApplyStation()
+        {
+            stationAsk = "";
+            double want = model.IsBreath ? station.SetPa : station.SetMPa;
+            if (want == 0 || !model.FollowStation(want, station.PopPct)) return;
+            string ask = "要求 " + ShowP(want) + (station.PopPct > 0 ? "，起跳点抬到 " + station.PopPct + "%（这次不该起跳）" : "");
+            loading = true;
+            for (int i = 0; i < paramRows.Count; i++)
+                if (paramRows[i] != null && (paramRows[i].Key == "set" || paramRows[i].Key == "reseat" || paramRows[i].Key == "src")) ShowParam(i);
+            loading = false;
+            dirty = true;
+            stationAsk = ask;
+            ShowSyncNote();
+            ShowStatus("跟校验台：" + (station.Valve.Length > 0 ? "阀门 " + station.Valve + "，" : "") + ask + "，阀门 " + ShowP(model.P["set"]) + " 起跳、" + ShowP(model.P["reseat"]) + " 回座，气源 " + ShowP(model.P["src"]), false);
         }
 
         // 脚本控制模式的每一拍：重读控制文件、推进压力、写状态、把活值贴到界面上（只读，不需要人点）。
@@ -998,12 +1218,9 @@ namespace zgkk_sp_simulator
             lblState.Text = model.Open ? "阀门 开启" : "阀门 关闭";
             lblState.BackColor = model.Open ? Color.OrangeRed : Color.Gainsboro;
             lblState.ForeColor = model.Open ? Color.White : Color.Black;
-            double drop = model.LeakDropPaPerMin;
-            string rate = model.BubblesPerMin > 0.05 ? "（" + model.BubblesPerMin.ToString("0.#") + " 个/分，压降 "
-                + (drop >= 1000 ? (drop / 1000).ToString("0.###") + " kPa/分" : drop.ToString(drop >= 10 ? "0.#" : "0.###") + " Pa/分") + "）" : "";
             lblSecond.Text = (model.IsOffline ? "液压 " + model.Hydraulic.ToString("0.0") + " MPa      " : "")
                 + "位移 " + model.Lift.ToString("0.00") + " mm      流量 " + model.Flow.ToString(model.Flow < 10 ? "0.00" : "0") + " m³/h      声音 " + model.Sound.ToString("0")
-                + " dB      出口温度 " + model.OutletTempC.ToString("0.0") + " ℃      腔体气温 " + model.TempC.ToString("0.0") + " ℃      气泡 " + model.Bubbles + " 个" + rate + "      已起跳 " + model.Pops + " 次";
+                + " dB      出口温度 " + model.OutletTempC.ToString("0.0") + " ℃      腔体气温 " + model.TempC.ToString("0.0") + " ℃      气泡 " + model.Bubbles + " 个      已起跳 " + model.Pops + " 次";
             lblTraffic.Text = link.IsOpen ? "收 " + link.Received + "  发 " + link.Sent : "串口没连";
         }
 

@@ -44,13 +44,9 @@ namespace zgkk_sp_simulator
         public double Lift { get; private set; }         // mm
         public double Flow { get; private set; }         // m³/h
         public double Sound { get; private set; }        // dB
-        public double BubblesPerMin { get; private set; }
-        public double LeakDropPaPerMin { get; private set; }   // 泄漏程度换算出来的压降，不在漏的时候是 0
         public double Time { get; private set; }
 
-        int bubbles;            // 串口线程读、置零
-        double bubbleAcc;
-        volatile bool bubbleZeroed;
+        int bubbles;            // 界面线程加，串口线程读、置零
         volatile int relayBits; // 校验台最近一次写来的继电器状态，哪一位是哪一路见 BitOfDy
         double tempK = 298.15;
         int selfPhase;
@@ -108,6 +104,22 @@ namespace zgkk_sp_simulator
         public bool HasHydraulic { get { return DyOf(Act.Clamp) > 0; } }
 
         // 需要多大夹紧压力跟口径、油缸、整定压力有关，模拟器不知道，由参数「至少要夹到」给
+        // 液压上限打不到要夹到的压力，校验台会一直等夹紧。clampAt = 校验台夹到多少才停，0 = 不知道，按「至少要夹到」比
+        public bool HydMaxTooLow(double clampAt) { return IsOffline && HasHydraulic && V("hydMax") <= Math.Max(clampAt, V("clampMin")); }
+
+        bool releasing;         // 正在回油
+        // 指示灯：这个动作现在是不是「在起作用」。夹紧 = 正在加压，或已经夹住（继电器断了、液压还在）；泄压、回油 = 继电器通着而且还有压力可放
+        public bool Working(Act a)
+        {
+            bool on = RelayOn(a, relayBits);
+            switch (a)
+            {
+                case Act.Vent: return on && Math.Abs(Pressure) * Scale > V("safeP") * 1e6 * (IsBreath ? 0.005 : 1);
+                case Act.Clamp: return on || HasHydraulic && !RelayOn(Act.Release, relayBits) && Hydraulic > 0 && Hydraulic >= V("clampMin");
+                case Act.Release: return on && Hydraulic > 0.01;
+                default: return on;
+            }
+        }
         bool NotClamped { get { return HasHydraulic && Hydraulic < V("clampMin"); } }
 
         public RelayFault RelayTrouble { get { return (RelayFault)(int)V("relayFault"); } }
@@ -156,7 +168,7 @@ namespace zgkk_sp_simulator
                     break;
                 case Act.Release:
                     if (Pressure * Scale > V("safeP") * 1e6) Say("带压松开：校验压力还有 " + Fmt(Pressure) + "（阀门带压放开）", true);
-                    Clamp = false; Hydraulic = 0;
+                    Clamp = false; releasing = true;
                     Say("松开");
                     break;
             }
@@ -261,7 +273,6 @@ namespace zgkk_sp_simulator
         public void ZeroBubbles()
         {
             Interlocked.Exchange(ref bubbles, 0);
-            bubbleZeroed = true;
             Say("收到校验台的气泡置零 → 计数归 0");
         }
 
@@ -274,11 +285,32 @@ namespace zgkk_sp_simulator
             Pressure = IsBreath ? p : Math.Max(0, p);
             Say("压力手改为 " + Fmt(Pressure));
         }
+        // 校验台进了一次测量，要求在 want 起跳（呼吸阀是 Pa，负的 = 负压方向）：阀门按「实际起跳 = 要求的 %」改，回座按原来的比例跟着变，
+        // 气源取要求的固定倍数（跟默认参数一样：安全阀 2 倍、呼吸阀 4 倍），至少是起跳的 1.5 倍，总能升到起跳
+        // pct > 0 = 这次用它代替「实际起跳 = 要求的 %」
+        public bool FollowStation(double want, double pct = 0)
+        {
+            double v = Math.Round(Math.Abs(want) * (pct > 0 ? pct : V("popPct")) / 100, 6), old = V("set");
+            if (!(v > 0)) return false;
+            P["reseat"] = Math.Round(old > 0 ? V("reseat") / old * v : v * 0.9, 6);
+            P["set"] = v;
+            P["src"] = Math.Round(Math.Max(Math.Abs(want) * (IsBreath ? 4 : 2), v * 1.5), 6);
+            if (IsBreath) turnTo = want < 0;
+            return true;
+        }
+        bool? turnTo;   // 呼吸阀等着换的方向，压力泄掉才换
         public void SetHydraulic(double p) { Hydraulic = Math.Max(0, p); Say("液压手改为 " + Hydraulic.ToString("0.00") + " MPa"); }
         public void SetTemp(double c) { OutletTempC = c; Say("出口温度手改为 " + c.ToString("0.0") + " ℃（会慢慢回到环境温度）"); }
-        public void SetBubbles(int n) { Interlocked.Exchange(ref bubbles, Math.Max(0, Math.Min(65535, n))); bubbleAcc = 0; Say("气泡数手改为 " + n); }
+        public void SetBubbles(int n) { Interlocked.Exchange(ref bubbles, Math.Max(0, Math.Min(65535, n))); Say("气泡数手改为 " + n); }
 
-        public void ClearCounters() { Pops = 0; Interlocked.Exchange(ref bubbles, 0); bubbleAcc = 0; }
+        // 【气泡 +1】：气泡只由人点，跟压力、阀门都没关系
+        public void AddBubble()
+        {
+            if (Interlocked.Increment(ref bubbles) > 65535) Interlocked.Exchange(ref bubbles, 65535);
+            Say("气泡 +1 → " + Bubbles);
+        }
+
+        public void ClearCounters() { Pops = 0; Interlocked.Exchange(ref bubbles, 0); }
 
         public void ResetAll()
         {
@@ -296,6 +328,11 @@ namespace zgkk_sp_simulator
 
         public void Step(double dt)
         {
+            if (turnTo != null && Math.Abs(Pressure) <= 50)
+            {
+                if (Negative != turnTo) ToggleDirection();
+                turnTo = null;
+            }
             int bits = relayBits;
             if (Mode == DriveMode.Relay)
             {
@@ -307,22 +344,20 @@ namespace zgkk_sp_simulator
                 if (IsOffline)
                 {
                     Clamp = RelayOn(Act.Clamp, bits);
-                    if (RelayOn(Act.Release, bits)) { Clamp = false; Hydraulic = 0; }
+                    releasing = RelayOn(Act.Release, bits);
+                    if (releasing) Clamp = false;
                 }
             }
             else if (Mode == DriveMode.Self) SelfDrive();
 
+            // 回油：液压上限那么高的压力约 3 秒放完
+            if (Clamp) releasing = false;
+            if (IsOffline && releasing) Hydraulic = Math.Max(0, Hydraulic - Math.Max(1, V("hydMax")) / 3 * dt);
             if (IsOffline && Clamp) Hydraulic = Math.Min(V("hydMax"), Hydraulic + V("hydRise") * dt);
             if (IsOffline) Hydraulic = Math.Max(0, Hydraulic - V("hydLeak") / 60 * dt);
 
             double set = V("set") * Scale, reseat = V("reseat") * Scale, vol = Math.Max(1e-6, V("vol") / 1000);
-            double tAmb = V("tAmb") + 273.15, bubVol = Math.Max(0.01, V("bubVol"));
-            // 泄漏：填的「个/分」就是这只阀门的泄漏程度。阀门关着、里面有压力就按这个数匀速出气泡，不跟压力变
-            // （30 个/分 = 稳稳地 2 秒一个）。漏掉的气 = 气泡数 × 一个气泡的体积，跟着把压力一点点带下来。
-            // 「有压力」= 高于密封压力的 2%，压力泄干净了就不再冒
-            double leakMass = Math.Max(0, V("bubN")) / 60 * bubVol * 1e-6 * Rho0;   // kg/s
-            double leakFloor = Math.Max(SealPressure * Scale * 0.02, IsBreath ? 1 : 100);
-            if (bubbleZeroed) { bubbleZeroed = false; bubbleAcc = 0; }
+            double tAmb = V("tAmb") + 273.15;
 
             Pump.FullRpm = (int)V("pumpRpm");
             Pump.NoFg = V("pumpFault") == 1;
@@ -337,7 +372,7 @@ namespace zgkk_sp_simulator
             }
 
             const int n = 20;
-            double h = dt / n, sign = Negative ? -1 : 1, g = Math.Abs(Pressure) * Scale, qValve = 0, qLeak = 0;
+            double h = dt / n, sign = Negative ? -1 : 1, g = Math.Abs(Pressure) * Scale, qValve = 0;
             for (int i = 0; i < n; i++)
             {
                 double pa = g + Patm;
@@ -352,18 +387,14 @@ namespace zgkk_sp_simulator
                 double liftMax = Math.Max(1e-6, V("lift"));
                 Lift += ((Open ? liftMax : 0) - Lift) * Math.Min(1, h / (Open ? 0.02 : 0.25));
                 qValve = MassFlow(V("dValve") * Math.Sqrt(Math.Max(0, Lift / liftMax)), pa, Patm, tempK);
-                qLeak = Open || Lift > liftMax * 0.02 || g <= leakFloor ? 0 : leakMass;
-                double qout = (Vent ? MassFlow(V("dOut"), pa, Patm, tempK) : 0) + qValve + qLeak;
+                double qout = (Vent ? MassFlow(V("dOut"), pa, Patm, tempK) : 0) + qValve;
                 double g2 = Math.Max(0, g + ((qin - qout) * R * tempK / vol - pipeLeak) * h);
                 tempK += tempK * (K - 1) / K * (g2 - g) / pa * 0.35;   // 充气发热、放气变冷（打了折：容器壁会吸热）
                 tempK += (tAmb - tempK) * h / 6;                        // 慢慢回到环境温度
                 g = g2;
-                bubbleAcc += qLeak / Rho0 * 1e6 * h / bubVol;           // 漏出来的气（常压下的体积）÷ 一个气泡的体积
                 if (!Open && set > 0 && g >= set) { Open = true; Pops++; Say("阀门起跳 @ " + Fmt(g / Scale * sign) + "（第 " + Pops + " 次）"); }
                 else if (Open && g <= reseat) { Open = false; Order.Popped(); Say("阀门回座 @ " + Fmt(g / Scale * sign)); }
             }
-            int whole = (int)bubbleAcc;
-            if (whole > 0) { bubbleAcc -= whole; if (Interlocked.Add(ref bubbles, whole) > 65535) Interlocked.Exchange(ref bubbles, 65535); }
 
             Pressure = g / Scale * sign;
             Time += dt;
@@ -380,10 +411,8 @@ namespace zgkk_sp_simulator
                 if (!toward) tau *= 8;
                 OutletTempC += (target - OutletTempC) * Math.Min(1, dt / tau);
             }
-            BubblesPerMin = qLeak / Rho0 * 1e6 / bubVol * 60;
-            LeakDropPaPerMin = qLeak * R * tempK / vol * 60;   // 漏掉的气（kg/s）换成这个容积里的压降
-            Flow = (qValve + qLeak) / Rho0 * 3600;
-            Sound = V("sBase") + 22 * Math.Log10(1 + (qValve + qLeak * 50 + (Vent ? 0.002 : 0)) / 0.0004);
+            Flow = qValve / Rho0 * 3600;
+            Sound = V("sBase") + 22 * Math.Log10(1 + (qValve + (Vent ? 0.002 : 0)) / 0.0004);
         }
 
         // 自己走：夹紧 → 给压到起跳 → 回座后泄到回座压力的六成 → 再给压……起跳 3 次后升到密封压力停住保压

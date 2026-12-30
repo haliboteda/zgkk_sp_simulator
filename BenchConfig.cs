@@ -28,6 +28,7 @@ namespace zgkk_sp_simulator
         // 模型里这一路的值一变（阀门动了）就自己清掉，接着跟模型。不存盘。
         // 其余的（压力、液压、温度、气泡数、固定值）手改时直接改模型，用不到这个
         public int? Manual;
+        public bool Station;                       // 从校验台同步来的行，不能改（状态、原始值除外）。不存盘
         public double ManualBase;
 
         public const int RawMax = 32767;
@@ -149,6 +150,7 @@ namespace zgkk_sp_simulator
         [DataMember] public DriveMode Mode = DriveMode.Hand;
         [DataMember] public int Unit;
         [DataMember] public string Port = "";
+        [DataMember] public string SyncFile = "";   // 校验台写整定压力的文件，空 = 不同步，见 StationSync
         // 窗口上次的位置和大小（没最大化时的），WinW = 0 表示还没存过
         [DataMember] public int WinX, WinY, WinW, WinH;
         [DataMember] public bool WinMax;
@@ -185,6 +187,7 @@ namespace zgkk_sp_simulator
             BenchSetup s;
             if (!Benches.TryGetValue(kind, out s) || s == null) Benches[kind] = s = new BenchSetup();
             if (s.P == null) s.P = new Dictionary<string, double>();
+            s.P.Remove("bubN"); s.P.Remove("bubVol");   // 旧设置里的「泄漏程度」，已经不用
             foreach (KeyValuePair<string, double> d in BenchConfig.DefaultParams(kind))
                 if (!s.P.ContainsKey(d.Key)) s.P[d.Key] = d.Value;
             if (s.Rows == null || s.Rows.Count == 0) s.Rows = BenchConfig.DefaultRows(kind);
@@ -241,7 +244,7 @@ namespace zgkk_sp_simulator
             D("气路", "vol", "被充容积", "L"),
             D("气路", "dIn", "给压孔径", "mm"),
             D("气路", "dOut", "泄压孔径", "mm"),
-            // 跟气泡无关的漏气：试校验台的自动补压
+            // 漏气只掉压力，不出气泡（气泡由人点【气泡 +1】）：试校验台的自动补压
             D("气路", "pipeLeak", "管路漏压", "P/分"),
             D("气路", "hydMax", "液压上限", "MPa", Offline),
             D("气路", "hydRise", "液压上升速度", "MPa/s", Offline),
@@ -249,11 +252,11 @@ namespace zgkk_sp_simulator
             D("气路", "hydLeak", "液压漏压", "MPa/分", Offline),
             D("被测阀门", "set", "整定压力", "P"),
             D("被测阀门", "reseat", "回座压力", "P"),
+            // 选了校验台的同步文件才用：130 = 校验台升到 120% 阀门还不开
+            D("被测阀门", "popPct", "实际起跳 = 要求的", "%"),
             D("被测阀门", "dValve", "开启后的通径", "mm"),
             D("被测阀门", "lift", "开启高度", "mm"),
-            D("被测阀门", "bubN", "泄漏程度", "个/分"),
             D("被测阀门", "sealPct", "密封压力", "% 整定"),
-            D("被测阀门", "bubVol", "一个气泡的体积", "cm³"),
             // 温度判开用：蒸汽填 180 这类、液氮填 -196，填成和环境温度一样就是空气（温度不变）
             D("被测阀门", "mediumT", "排放介质温度", "℃", Safety, true),
             D("被测阀门", "tRise", "出口温度响应", "秒", Safety),
@@ -285,7 +288,7 @@ namespace zgkk_sp_simulator
                 { "src", br ? 6000 : 2.0 }, { "vol", br ? 50 : 20 }, { "dIn", br ? 4 : 3 }, { "dOut", br ? 8 : 6 },
                 { "hydMax", 16 }, { "hydRise", 4 },
                 { "set", br ? 1500 : 1.0 }, { "reseat", br ? 1200 : 0.9 }, { "dValve", br ? 20 : 6 }, { "lift", 4 },
-                { "bubN", 0 }, { "sealPct", 90 }, { "bubVol", 0.3 },
+                { "sealPct", 90 }, { "popPct", 100 },
                 { BenchModel.DyKey(Act.Supply), 1 }, { BenchModel.DyKey(Act.Vent), 2 }, { BenchModel.DyKey(Act.Clamp), 3 }, { BenchModel.DyKey(Act.Release), 4 },
                 { "mediumT", 25 }, { "tRise", 1 },
                 { "tAmb", 25 }, { "sBase", 45 }, { "jitter", 0 }, { "delay", 0 }, { "safeP", 0.01 },
